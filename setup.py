@@ -1,5 +1,4 @@
 import os
-from pathlib import Path
 
 import torch
 from setuptools import find_packages, setup
@@ -20,7 +19,6 @@ nvcc_flags += ["-O0", "-G"] if debug else ["-O3"]
 if fast_math and not debug:
     nvcc_flags.append("--use_fast_math")
 
-csrc = Path(__file__).parent / "csrc"
 
 setup(
     name="flash-acc-reg",
@@ -29,7 +27,10 @@ setup(
     ext_modules=[
         CUDAExtension(
             name="flash_acc_reg._C",
-            sources=["csrc/bindings.cpp", "csrc/flashattn.cu"], # if u want to build versatile attn for any shape , use double buffered folder-- same file names
+            depends=["csrc/" + name + ".cuh" for name in (
+                "mma_helpers", "fwd_kernel", "fwd_launch", "bwd_kernel", "bwd_launch"
+            )],
+            sources=["csrc/bindings.cpp", "csrc/flashattn.cu"],
             extra_compile_args={"cxx": ["-O3", "-std=c++17"], "nvcc": nvcc_flags},
         )
     ],

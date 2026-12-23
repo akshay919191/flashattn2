@@ -1,0 +1,30 @@
+RTX 3050 6GB Laptop GPU | sm_86 | PyTorch 2.7.1+cu118 | Python 3.10 | CUDA Toolkit 11.8
+
+$ python -m pytest -q
+........................................................................ [  9%]
+........................................................................ [ 18%]
+........................................................................ [ 27%]
+........................................................................ [ 36%]
+........................................................................ [ 45%]
+........................................................................ [ 54%]
+........................................................................ [ 64%]
+........................................................................ [ 73%]
+........................................................................ [ 82%]
+........................................................................ [ 91%]
+...................................................................      [100%]
+787 passed in 6.11s
+
+$ compute-sanitizer --error-exitcode 1 --tool memcheck --kernel-name kns=flashattn_ python -m tests.smoke
+========= COMPUTE-SANITIZER
+Passed 54 forward and backward cases on NVIDIA GeForce RTX 3050 6GB Laptop GPU
+========= ERROR SUMMARY: 0 errors
+
+$ compute-sanitizer --error-exitcode 1 --tool synccheck --kernel-name kns=flashattn_ python -m tests.smoke
+========= COMPUTE-SANITIZER
+Passed 54 forward and backward cases on NVIDIA GeForce RTX 3050 6GB Laptop GPU
+========= ERROR SUMMARY: 0 errors
+
+$ compute-sanitizer --error-exitcode 1 --tool racecheck --kernel-name kns=flashattn_ python -m tests.smoke
+========= COMPUTE-SANITIZER
+Passed 54 forward and backward cases on NVIDIA GeForce RTX 3050 6GB Laptop GPU
+========= RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)

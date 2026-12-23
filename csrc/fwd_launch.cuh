@@ -1,6 +1,6 @@
 #pragma once
 
-#include "fwd_kernel.cuh"   // = flashattn_fwd_fixed.cuh
+#include "fwd_kernel.cuh"
 
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -86,16 +86,7 @@ static std::vector<torch::Tensor> launch_fwd_auto(
 }
 
 
-// smem = max(Br, 2*Bc) * (D_PAD+8) * 2, because Q is staged in the K/V region.
-// Budget for 2 blocks/SM on sm_86: (102400 / 2) - 1024 reserved = 50176 B per block.
-//   D<=96:  Bc=64 -> 128 rows   D=96: 26624B
-//   D=128:  Bc=32 ->  64 rows   17408B
-//   D=160:  Bc=32 ->  64 rows   21504B
-//   D=192:  Bc=32 ->  64 rows   25600B   (was 51200B: only 1 block/SM)
-//   D=224:  Bc=32 ->  64 rows   29696B
-//   D=256:  Bc=32 ->  64 rows   33792B   (was 50688B: only 1 block/SM)
-// Bc=16 costs the same smem as Bc=32 now; check -Xptxas -v for spills at D=224/256
-// and drop back to 16 if Bc=32 spills.
+// Q aliases K/V. With 64 query rows, Bc=16 and Bc=32 need equal space.
 template<bool Masked>
 static std::vector<torch::Tensor> dispatch_fwd(
     int d_pad,
@@ -107,13 +98,13 @@ static std::vector<torch::Tensor> dispatch_fwd(
         case  32: return launch_fwd_auto< 32, 64, Masked>(Q, K, V);
         case  64: return launch_fwd_auto< 64, 64, Masked>(Q, K, V);
         case  80: return launch_fwd_auto< 80, 64, Masked>(Q, K, V);
-        case  96: return launch_fwd_auto< 96, 64, Masked>(Q, K, V);
-        case 128: return launch_fwd_auto<128, 32, Masked>(Q, K, V);
+        case  96: return launch_fwd_auto< 96, 32, Masked>(Q, K, V);
+        case 128: return launch_fwd_auto<128, 64, Masked>(Q, K, V);
         case 160: return launch_fwd_auto<160, 32, Masked>(Q, K, V);
         case 192: return launch_fwd_auto<192, 32, Masked>(Q, K, V);
         case 224: return launch_fwd_auto<224, 32, Masked>(Q, K, V);
-        case 256: return launch_fwd_auto<256, 32, Masked>(Q, K, V);
+        case 256: return launch_fwd_auto<256, Masked ? 16 : 32, Masked>(Q, K, V);
     }
-    TORCH_CHECK(false, "unsupported D_PAD");
+    TORCH_CHECK(false, "unsupported head dimension ", d_pad);
     return {};
 }

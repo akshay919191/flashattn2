@@ -1,3 +1,5 @@
+import torch  # Load the PyTorch shared libraries before importing the extension.
+
 __version__ = "0.1.0"
 
 try:

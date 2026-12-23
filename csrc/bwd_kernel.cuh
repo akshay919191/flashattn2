@@ -95,14 +95,12 @@ __global__ void flashattn_bwd_preprocess(
     }
 }
 
-template<int Bc>
-__host__ __device__ constexpr int flashattn_bwd_dq_region_rows() {
-    return (4 * Bc > 64) ? 4 * Bc : 64;
-}
-
 template<int Bc, int D_PAD>
 __host__ __device__ constexpr size_t flashattn_bwd_dq_smem_bytes() {
-    return static_cast<size_t>(64 + flashattn_bwd_dq_region_rows<Bc>()) *
+    // Q and dO take 128 rows initially. With dO in registers both
+    // regions can be reused by the two K/V stages.
+    constexpr int rows = 4 * Bc + (D_PAD <= 128 ? 0 : 64);
+    return static_cast<size_t>(rows > 128 ? rows : 128) *
            (D_PAD + 8) * sizeof(__half);
 }
 
@@ -142,7 +140,7 @@ flashattn_bwd_dq(
     const int lane4  = lane & 3;
     const int lane16 = lane & 15;
 
-    const int tileid    = blockIdx.x;
+    const int tileid    = masked ? gridDim.x - 1 - blockIdx.x : blockIdx.x;
     const int headid    = blockIdx.y;
     const int batchid   = blockIdx.z;
     const int num_heads = gridDim.y;
@@ -184,8 +182,10 @@ flashattn_bwd_dq(
 
     extern __shared__ __align__(16) char smem_raw[];
     const uint32_t S0  = static_cast<uint32_t>(__cvta_generic_to_shared(smem_raw));
+    constexpr bool cache_do = D_PAD <= 128;
     const uint32_t DO0 = S0;
     const uint32_t REG = S0 + Br * STRIDE * sizeof(__half);
+    const uint32_t KV0 = cache_do ? S0 : REG;
     constexpr uint32_t TILE_BYTES  = Bc * STRIDE * sizeof(__half);
     constexpr uint32_t STAGE_BYTES = 2 * TILE_BYTES;
 
@@ -217,15 +217,17 @@ flashattn_bwd_dq(
     asm volatile("cp.async.wait_group 0;\n" ::: "memory");
     __syncthreads();
 
-    uint32_t q_frag[Dk][4];
+    uint32_t q_frag[Dk][4], do_frag[cache_do ? Dk : 1][4];
     #pragma unroll
     for (int ks = 0; ks < Dk; ++ks) {
+        if constexpr (cache_do)
+            ldmatrix_x4(do_frag[ks], DO0 + a_lane + static_cast<uint32_t>(ks * 16 * sizeof(__half)));
         ldmatrix_x4(q_frag[ks], REG + a_lane + static_cast<uint32_t>(ks * 16 * sizeof(__half)));
     }
     __syncthreads();
 
     auto issue_kv = [&](int tile, int stage) {
-        const uint32_t base = REG + stage * STAGE_BYTES;
+        const uint32_t base = KV0 + stage * STAGE_BYTES;
         load_tile_dispatch<Bc, D_PAD, STRIDE, FULL_TILES>(Kptr, base,              tid, tile, Skv);
         load_tile_dispatch<Bc, D_PAD, STRIDE, FULL_TILES>(Vptr, base + TILE_BYTES, tid, tile, Skv);
         asm volatile("cp.async.commit_group;\n");
@@ -246,7 +248,7 @@ flashattn_bwd_dq(
 
         if (kv_tile + 1 < kv_tiles_to_process) issue_kv(kv_tile + 1, stage ^ 1);
 
-        const uint32_t K_s = REG + stage * STAGE_BYTES;
+        const uint32_t K_s = KV0 + stage * STAGE_BYTES;
         const uint32_t V_s = K_s + TILE_BYTES;
 
         float S_frag[Bk * 4];
@@ -256,8 +258,8 @@ flashattn_bwd_dq(
 
         #pragma unroll
         for (int ks = 0; ks < Dk; ++ks) {
-            uint32_t do_frag[4];
-            ldmatrix_x4(do_frag, DO0 + a_lane + static_cast<uint32_t>(ks * 16 * sizeof(__half)));
+            if constexpr (!cache_do)
+                ldmatrix_x4(do_frag[0], DO0 + a_lane + static_cast<uint32_t>(ks * 16 * sizeof(__half)));
             #pragma unroll
             for (int kb = 0; kb < Bk; ++kb) {
                 const uint32_t off =
@@ -266,7 +268,7 @@ flashattn_bwd_dq(
                 ldmatrix_x2(k_frag, K_s + off);
                 ldmatrix_x2(v_frag, V_s + off);
                 mma_m16n8k16(&S_frag[kb * 4],  q_frag[ks], k_frag);
-                mma_m16n8k16(&dP_frag[kb * 4], do_frag,    v_frag);
+                mma_m16n8k16(&dP_frag[kb * 4], do_frag[cache_do ? ks : 0], v_frag);
             }
         }
 
@@ -334,14 +336,26 @@ flashattn_bwd_dq(
     store_frag_f16<D_PAD, FULL_TILES>(dQ_frag, dQptr, row0, Sq, lane4, scale);
 }
 
+// At D=192/256, padding would put two stages above the 99 KiB limit on sm_86.
+template<int D>
+__host__ __device__ constexpr int kv_stride() {
+    return (D == 192 || D == 256) ? D : D + 8;
+}
+
 template<int Bq, int NS, int D_PAD>
 __host__ __device__ constexpr size_t flashattn_bwd_dkdv_smem_bytes() {
-    return static_cast<size_t>(2 * 64 + 2 * NS * Bq) * (D_PAD + 8) * sizeof(__half)
+    return static_cast<size_t>(2 * 64 + 2 * NS * Bq) * kv_stride<D_PAD>() * sizeof(__half)
          + static_cast<size_t>(2 * NS * Bq) * sizeof(float);
 }
 
+__device__ __forceinline__ uint32_t transpose8(uint32_t x) {
+    uint32_t y;
+    asm volatile("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(y) : "r"(x));
+    return y;
+}
+
 template<int Bq, int NS, int D_PAD, bool masked, bool FULL_TILES>
-__global__ void __launch_bounds__(128, 2)
+__global__ void __launch_bounds__(256, 1)
 flashattn_bwd_dkdv(
     const __half* __restrict__ Q,
     const __half* __restrict__ K,
@@ -359,14 +373,13 @@ flashattn_bwd_dkdv(
 ) {
     using flashattn_bwd_detail::mma_m16n8k16;
     using flashattn_bwd_detail::load_stats_tile;
-    using flashattn_bwd_detail::store_frag_f16;
 
     constexpr int Bkv = 64;
     static_assert(Bq >= 16 && Bq % 16 == 0 && Bq <= 128, "Bq must be a multiple of 16, <= 128");
     static_assert(NS == 1 || NS == 2, "NS must be 1 or 2");
     static_assert(D_PAD > 0 && D_PAD % 16 == 0, "D_PAD must be positive and divisible by 16");
 
-    if (blockDim.x != 128) return;
+    if (blockDim.x != 256) return;
     if (actual_D != D_PAD || Sq <= 0 || Skv <= 0) return;
     if (numKVheads <= 0 || numQheads % numKVheads != 0) return;
     if constexpr (FULL_TILES) {
@@ -408,10 +421,9 @@ flashattn_bwd_dkdv(
     if (steps < 0) steps = 0;
     const int total_steps = steps * group;
 
-    constexpr int STRIDE = D_PAD + 8;
+    constexpr int STRIDE = kv_stride<D_PAD>();
     constexpr int Dk = D_PAD / 16;
-    constexpr int Bk = Bq / 8;
-    constexpr int Dv = D_PAD / 8;
+    constexpr int Dv = D_PAD / 16;
 
     extern __shared__ __align__(16) char smem_raw[];
     const uint32_t S0 = static_cast<uint32_t>(__cvta_generic_to_shared(smem_raw));
@@ -427,12 +439,16 @@ flashattn_bwd_dkdv(
     const float* L2s_f  = reinterpret_cast<const float*>(smem_raw + STAT_OFF);
     const float* Ds_f   = L2s_f + NS * Bq;
 
-    const uint32_t a_lane =
-        static_cast<uint32_t>(((warp * 16 + lane16) * STRIDE + ((lane < 16) ? 0 : 8)) * sizeof(__half));
-    const uint32_t k_lane =
-        static_cast<uint32_t>(((lane16 & 7) * STRIDE + (lane16 >> 3) * 8) * sizeof(__half));
-    const uint32_t v_lane =
-        static_cast<uint32_t>((lane16 * STRIDE) * sizeof(__half));
+    // Only unpadded rows start on 128-byte boundaries. Apply the same
+    // permutation as the async loader within each group of 64 features.
+    auto fragment_offset = [&](uint32_t base, int chunk) {
+        if constexpr (STRIDE == D_PAD)
+            return (base + chunk * 32u) ^ static_cast<uint32_t>((lane & 7) * 16);
+        return base + chunk * 32u;
+    };
+    const uint32_t q_lane = (lane16 * STRIDE + (lane >> 4) * 8) * sizeof(__half);
+    const uint32_t kv_lane = ((warp * 8 + (lane16 & 7)) * STRIDE + (lane16 >> 3) * 8) * sizeof(__half);
+    const uint32_t qt_lane = (((lane & 7) + (lane >> 4) * 8) * STRIDE + (lane & 8)) * sizeof(__half);
 
     float dK_frag[Dv * 4];
     float dV_frag[Dv * 4];
@@ -442,10 +458,9 @@ flashattn_bwd_dkdv(
     const float scale      = 1.0f / sqrtf(static_cast<float>(D_PAD));
     const float scale_log2 = scale * kLog2e;
 
-    auto issue_step = [&](int flat) {
-        const int gi    = flat / steps;
-        const int qt    = first_tile + (flat - gi * steps);
-        const int stage = (NS == 2) ? (flat & 1) : 0;
+    // Only the first four warps issue the 128-thread cooperative copies.
+    auto issue_step = [&](int qt, int gi, int stage) {
+        if (tid >= 128) return;
         const int qh    = kv_headid * group + gi;
         const long long qrow0 = (static_cast<long long>(batchid) * numQheads + qh) * Sq;
 
@@ -460,138 +475,121 @@ flashattn_bwd_dkdv(
         asm volatile("cp.async.commit_group;\n");
     };
 
-    load_tile_dispatch<Bkv, D_PAD, STRIDE, FULL_TILES>(Kptr, Ks, tid, tileid, Skv);
-    load_tile_dispatch<Bkv, D_PAD, STRIDE, FULL_TILES>(Vptr, Vs, tid, tileid, Skv);
+    if (tid < 128) load_tile_dispatch<Bkv, D_PAD, STRIDE, FULL_TILES>(Kptr, Ks, tid, tileid, Skv);
+    if (tid < 128) load_tile_dispatch<Bkv, D_PAD, STRIDE, FULL_TILES>(Vptr, Vs, tid, tileid, Skv);
     if (total_steps > 0) {
-        issue_step(0);
+        issue_step(first_tile, 0, 0);
     } else {
         asm volatile("cp.async.commit_group;\n");
     }
     asm volatile("cp.async.wait_group 0;\n" ::: "memory");
     __syncthreads();
 
-    const int kvrow0 = kv_start + warp * 16 + (lane >> 2);
-    const int kvrow1 = kvrow0 + 8;
-    const int warp_kv_last = kv_start + warp * 16 + 15;
+    const int kvrow = kv_start + warp * 8;
+    const int key = kvrow + lane4 * 2;
 
-    for (int step = 0; step < total_steps; ++step) {
-        if constexpr (NS == 2) {
-
-            if (step + 1 < total_steps) issue_step(step + 1);
+    // Keep the stationary operands in registers when the head is small
+    // enough. Larger heads need those registers for FP32 gradient tiles.
+    constexpr bool cache_kv = D_PAD <= 160;
+    uint32_t kb[cache_kv ? Dk : 1][2], vb[cache_kv ? Dk : 1][2];
+    if constexpr (cache_kv) {
+        #pragma unroll
+        for (int ks = 0; ks < Dk; ++ks) {
+            const uint32_t ko = fragment_offset(kv_lane, ks);
+            ldmatrix_x2(kb[ks], Ks + ko);
+            ldmatrix_x2(vb[ks], Vs + ko);
         }
+    }
 
-        const int stage   = (NS == 2) ? (step & 1) : 0;
-        const int qt      = first_tile + (step % steps);
+    // Walk query tiles and grouped heads without a runtime divide in the loop.
+    int qt = first_tile;
+    int gi = 0;
+    for (int step = 0; step < total_steps; ++step) {
+        const int stage = (NS == 2) ? (step & 1) : 0;
         const int q_start = qt * Bq;
+        if (++qt == q_tiles) {
+            qt = first_tile;
+            ++gi;
+        }
+        if constexpr (NS == 2) {
+            if (step + 1 < total_steps) issue_step(qt, gi, stage ^ 1);
+        }
 
         const uint32_t Q_s  = Qs0  + stage * Q_TILE;
         const uint32_t dO_s = dOs0 + stage * Q_TILE;
         const float*   L2s  = L2s_f + stage * Bq;
         const float*   Ds   = Ds_f  + stage * Bq;
 
-        float S_frag[Bk * 4];
-        float dP_frag[Bk * 4];
+        // One warp owns eight keys. Form [16 queries, 8 keys] scores, then
+        // accumulate [16 features, 8 keys] gradients in transposed layout.
         #pragma unroll
-        for (int i = 0; i < Bk * 4; ++i) { S_frag[i] = 0.0f; dP_frag[i] = 0.0f; }
-
-        #pragma unroll
-        for (int ks = 0; ks < Dk; ++ks) {
-            uint32_t k_a[4], v_a[4];
-            ldmatrix_x4(k_a, Ks + a_lane + static_cast<uint32_t>(ks * 16 * sizeof(__half)));
-            ldmatrix_x4(v_a, Vs + a_lane + static_cast<uint32_t>(ks * 16 * sizeof(__half)));
+        for (int qr = 0; qr < Bq; qr += 16) {
+            float scores[4] = {}, dp[4] = {};
             #pragma unroll
-            for (int kb = 0; kb < Bk; ++kb) {
-                const uint32_t off =
-                    k_lane + static_cast<uint32_t>((kb * 8 * STRIDE + ks * 16) * sizeof(__half));
-                uint32_t q_b[2], do_b[2];
-                ldmatrix_x2(q_b,  Q_s  + off);
-                ldmatrix_x2(do_b, dO_s + off);
-                mma_m16n8k16(&S_frag[kb * 4],  k_a, q_b);
-                mma_m16n8k16(&dP_frag[kb * 4], v_a, do_b);
-            }
-        }
-
-        if constexpr (!FULL_TILES) {
-            if (q_start + Bq > Sq) {
-                #pragma unroll
-                for (int kb = 0; kb < Bk; ++kb) {
-                    const int q0 = q_start + kb * 8 + lane4 * 2;
-                    if (q0     >= Sq) { S_frag[kb*4+0] = -INFINITY; S_frag[kb*4+2] = -INFINITY; }
-                    if (q0 + 1 >= Sq) { S_frag[kb*4+1] = -INFINITY; S_frag[kb*4+3] = -INFINITY; }
+            for (int ks = 0; ks < Dk; ++ks) {
+                uint32_t qa[4], doa[4];
+                const uint32_t qo = fragment_offset(q_lane, ks) + qr * STRIDE * 2;
+                ldmatrix_x4(qa, Q_s + qo);
+                ldmatrix_x4(doa, dO_s + qo);
+                const int slot = cache_kv ? ks : 0;
+                if constexpr (!cache_kv) {
+                    const uint32_t ko = fragment_offset(kv_lane, ks);
+                    ldmatrix_x2(kb[slot], Ks + ko);
+                    ldmatrix_x2(vb[slot], Vs + ko);
                 }
+                mma_m16n8k16(scores, qa, kb[slot]);
+                mma_m16n8k16(dp, doa, vb[slot]);
             }
-        }
 
-        if constexpr (masked) {
-            if (q_start + kv_off < warp_kv_last) {
+            uint32_t prob[2], ds[2];
+            #pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const int row = qr + (lane >> 2) + 8 * r;
+                const int q = q_start + row;
+                const float l = L2s[row], delta = Ds[row];
+                float p[2];
                 #pragma unroll
-                for (int kb = 0; kb < Bk; ++kb) {
-                    const int q0 = q_start + kb * 8 + lane4 * 2;
-                    if (kvrow0 > q0     + kv_off) S_frag[kb*4+0] = -INFINITY;
-                    if (kvrow0 > q0 + 1 + kv_off) S_frag[kb*4+1] = -INFINITY;
-                    if (kvrow1 > q0     + kv_off) S_frag[kb*4+2] = -INFINITY;
-                    if (kvrow1 > q0 + 1 + kv_off) S_frag[kb*4+3] = -INFINITY;
+                for (int c = 0; c < 2; ++c) {
+                    const bool valid = (FULL_TILES || q < Sq) && (!masked || key + c <= q + kv_off);
+                    p[c] = valid ? exp2f(scores[2*r+c] * scale_log2 - l) : 0.0f;
                 }
+                prob[r] = transpose8(pack_float2_to_half2_u32(p[0], p[1]));
+                ds[r] = transpose8(pack_float2_to_half2_u32(
+                    p[0] * (dp[2*r] - delta), p[1] * (dp[2*r+1] - delta)));
             }
-        }
-
-        #pragma unroll
-        for (int kb = 0; kb < Bk; kb += 2) {
-            const float2 la = *reinterpret_cast<const float2*>(&L2s[ kb      * 8 + lane4 * 2]);
-            const float2 lb = *reinterpret_cast<const float2*>(&L2s[(kb + 1) * 8 + lane4 * 2]);
-            const float2 da = *reinterpret_cast<const float2*>(&Ds [ kb      * 8 + lane4 * 2]);
-            const float2 db = *reinterpret_cast<const float2*>(&Ds [(kb + 1) * 8 + lane4 * 2]);
-
-            const float p0 = exp2f(S_frag[ kb    * 4 + 0] * scale_log2 - la.x);
-            const float p1 = exp2f(S_frag[ kb    * 4 + 1] * scale_log2 - la.y);
-            const float p2 = exp2f(S_frag[ kb    * 4 + 2] * scale_log2 - la.x);
-            const float p3 = exp2f(S_frag[ kb    * 4 + 3] * scale_log2 - la.y);
-            const float p4 = exp2f(S_frag[(kb+1) * 4 + 0] * scale_log2 - lb.x);
-            const float p5 = exp2f(S_frag[(kb+1) * 4 + 1] * scale_log2 - lb.y);
-            const float p6 = exp2f(S_frag[(kb+1) * 4 + 2] * scale_log2 - lb.x);
-            const float p7 = exp2f(S_frag[(kb+1) * 4 + 3] * scale_log2 - lb.y);
-
-            uint32_t p_frag[4], ds_frag[4];
-            p_frag[0] = pack_float2_to_half2_u32(p0, p1);
-            p_frag[1] = pack_float2_to_half2_u32(p2, p3);
-            p_frag[2] = pack_float2_to_half2_u32(p4, p5);
-            p_frag[3] = pack_float2_to_half2_u32(p6, p7);
-
-            ds_frag[0] = pack_float2_to_half2_u32(p0 * (dP_frag[ kb    * 4 + 0] - da.x),
-                                                  p1 * (dP_frag[ kb    * 4 + 1] - da.y));
-            ds_frag[1] = pack_float2_to_half2_u32(p2 * (dP_frag[ kb    * 4 + 2] - da.x),
-                                                  p3 * (dP_frag[ kb    * 4 + 3] - da.y));
-            ds_frag[2] = pack_float2_to_half2_u32(p4 * (dP_frag[(kb+1) * 4 + 0] - db.x),
-                                                  p5 * (dP_frag[(kb+1) * 4 + 1] - db.y));
-            ds_frag[3] = pack_float2_to_half2_u32(p6 * (dP_frag[(kb+1) * 4 + 2] - db.x),
-                                                  p7 * (dP_frag[(kb+1) * 4 + 3] - db.y));
-
             #pragma unroll
             for (int vs = 0; vs < Dv; ++vs) {
-                const uint32_t off = v_lane +
-                    static_cast<uint32_t>(((kb / 2) * 16 * STRIDE + vs * 8) * sizeof(__half));
-                uint32_t do_t[2], q_t[2];
-                ldmatrix_x2_trans(do_t, dO_s + off);
-                ldmatrix_x2_trans(q_t,  Q_s  + off);
-                mma_m16n8k16(&dV_frag[vs * 4], p_frag,  do_t);
-                mma_m16n8k16(&dK_frag[vs * 4], ds_frag, q_t);
+                const uint32_t off = fragment_offset(qt_lane, vs) + qr * STRIDE * 2;
+                uint32_t dot[4], qt_frag[4];
+                ldmatrix_x4_trans(dot, dO_s + off);
+                ldmatrix_x4_trans(qt_frag, Q_s + off);
+                mma_m16n8k16(&dV_frag[vs * 4], dot, prob);
+                mma_m16n8k16(&dK_frag[vs * 4], qt_frag, ds);
             }
         }
 
         if constexpr (NS == 2) {
-
             asm volatile("cp.async.wait_group 0;\n" ::: "memory");
             __syncthreads();
         } else {
             __syncthreads();
             if (step + 1 < total_steps) {
-                issue_step(step + 1);
+                issue_step(qt, gi, 0);
                 asm volatile("cp.async.wait_group 0;\n" ::: "memory");
                 __syncthreads();
             }
         }
     }
 
-    store_frag_f16<D_PAD, FULL_TILES>(dK_frag, dKptr, kvrow0, Skv, lane4, scale);
-    store_frag_f16<D_PAD, FULL_TILES>(dV_frag, dVptr, kvrow0, Skv, lane4, 1.0f);
+    #pragma unroll
+    for (int i = 0; i < D_PAD / 8; ++i) {
+        const uint32_t dk = transpose8(pack_float2_to_half2_u32(dK_frag[2*i] * scale, dK_frag[2*i+1] * scale));
+        const uint32_t dv = transpose8(pack_float2_to_half2_u32(dV_frag[2*i], dV_frag[2*i+1]));
+        const int row = kvrow + (lane >> 2);
+        if (FULL_TILES || row < Skv) {
+            const size_t addr = static_cast<size_t>(row) * D_PAD + i * 8 + lane4 * 2;
+            *reinterpret_cast<uint32_t*>(dKptr + addr) = dk;
+            *reinterpret_cast<uint32_t*>(dVptr + addr) = dv;
+        }
+    }
 }

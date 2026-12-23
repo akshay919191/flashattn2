@@ -15,6 +15,6 @@ def build():
         name="flash_acc_reg_jit",
         sources=[str(csrc / "bindings.cpp"), str(csrc / "flashattn.cu")],
         extra_cflags=["-O3", "-std=c++17"],
-        extra_cuda_cflags=["-O3", "--use_fast_math", "-std=c++17", "-lineinfo"],
+        extra_cuda_cflags=["-O3", "--use_fast_math", "--expt-relaxed-constexpr", "-std=c++17", "-lineinfo"],
         verbose=True,
     )

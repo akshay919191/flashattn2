@@ -1,335 +1,156 @@
-# flashattn-scratch
+# FlashAttention in CUDA C++
 
-FlashAttention-2 forward kernels written from scratch in **CUDA C++ with inline PTX**, tuned for Ampere (developed on an **RTX 3050 6 GB Laptop**, sm_86).
+Fused FP16 attention for PyTorch, implemented in CUDA C++ and inline PTX. The forward and backward kernels use Tensor Cores, FP32 accumulation and tiled softmax. They support dense and causal attention, grouped and multi-query heads, and different query and key lengths.
 
-Benchmarks compare kernel latency and throughput against **PyTorch SDPA** across head dimensions, head counts and sequence lengths up to 32K.
+[Build](#build) · [Use](#use) · [Test](#test) · [Benchmarks](#benchmarks) · [Kernel design and tile sizes](docs/kernels.md)
 
-## Implementation
+On an **RTX 3050 6 GB Laptop GPU**, median speedup over the original implementation was **1.048× forward** and **1.032× backward** across 18 configurations per pass. The largest improvement was in backward at head dimension 256, with a **1.266×** median speedup. PyTorch Flash SDPA still led backward.
 
-- Tensor Core `mma.sync` (`m16n8k16`) for QK^T and PV, with FP16 operands and FP32 accumulation.
-- Online softmax in the base-2 domain (`softmax_scale · log2(e)` folded into the scores, `exp2f`) and output accumulation in registers.
-- Four warps per block; K and V tiles streamed through shared memory with `cp.async`, each load overlapped with the other operand's compute (V_j loads during QK^T, K_{j+1} during softmax and PV).
-- Q is staged through shared memory once, moved to registers with `ldmatrix`, and its rows are then reused for K/V, so the block needs only `max(64, 2·Bc)` tile rows of shared memory.
+## Build
 
-The forward kernel supports **dense and causal attention, GQA/MQA and unequal query/KV lengths**, including lengths that are not multiples of the tile size. A baseline backward pass is included.
-
-[Design notes](#design-notes) | [Kernel performance](#kernel-performance) | [Backward performance](#backward-performance) | [Profiling](#profiling-and-diagnostics) | [Project layout](#project-layout) | [Build options](#build-options)
-
-## Kernel Performance
-
-**RTX 3050 6 GB Laptop (GA107, sm_86), PyTorch 2.7.1+cu118, CUDA 11.8.** Batch size 1, eight Q/KV heads, head dimension 64. SDPA backend `auto`. FP16 inputs, FP32 accumulation. Each reported latency is the median across three full sweeps; each sweep uses the median of timed calls with an L2 flush between calls.
-
-TFLOP/s is `4·B·H·N²·D` FLOPs (halved for causal) divided by the median latency.
-
-![Kernel throughput](docs/figures/kernel-throughput.png)
-
-Execution time (ms), lower is better:
-
-| Mask | Sequence length | Custom | SDPA |
-|---|---:|---:|---:|
-| Dense | 1024 | 0.156 | 0.178 |
-| Dense | 2048 | 0.482 | 0.525 |
-| Dense | 4096 | 1.892 | 1.910 |
-| Dense | 8192 | 7.726 | 7.656 |
-| Dense | 16384 | 31.151 | 30.790 |
-| Dense | 32768 | 124.405 | 124.677 |
-| Causal | 1024 | 0.095 | 0.115 |
-| Causal | 2048 | 0.294 | 0.329 |
-| Causal | 4096 | 1.054 | 1.128 |
-| Causal | 8192 | 4.152 | 4.261 |
-| Causal | 16384 | 17.371 | 16.881 |
-| Causal | 32768 | 72.574 | 67.523 |
-
-The full sweep covers **108 cases**: head dimension 64/128/256, 8/16/32 heads, sequence lengths 1024 to 32768, dense and causal. Custom throughput spans **13.80–18.16 TFLOP/s for dense** and **11.28–16.55 TFLOP/s for causal** attention, using the per-case median latency across three full sweeps.
-
-[All cases](benchmarks/results/fwd.csv)
-
-### Reproduce
+The tested setup uses Linux, Conda, Python 3.10, PyTorch 2.7.1+cu118, CUDA Toolkit 11.8 and GCC/G++ 11. You need an NVIDIA GPU with compute capability 8.0 or newer and a toolkit that supports its architecture. Testing and tuning were on sm_86.
 
 ```bash
-# full sweep, batch size 1 for every N
-python -m benchmarks.bench_fwd --tokens 1 --csv benchmarks/results/fwd.csv
-
-# chart + markdown table for one (D, H) slice
-python -m benchmarks.plot_fwd --csv benchmarks/results/fwd.csv --dim 64 --heads 8
-```
-
-The sweep takes a while at N = 32768 (seconds per call); `--budget-ms` caps the per-config time by shrinking warmup and iteration counts.
-
-## Backward Performance
-
-**RTX 3050 6 GB Laptop (GA107, sm_86), PyTorch 2.7.1+cu118, CUDA 11.8.** FP16 inputs, FP32 accumulation, 16 Q/KV heads, head dimensions 64 and 128, sequence lengths 1024–4096, batch sizes 1 and 2. PyTorch SDPA is forced to the Flash backend. Each listed latency is the median across three full sweeps; each sweep uses 10 warmup calls and the median of 50 timed calls.
-
-Backward TFLOP/s is `10·B·H·N²·D` FLOPs (halved for causal) divided by the median latency.
-
-![Backward kernel throughput](docs/figures/backward-throughput.png)
-
-Execution time (ms), lower is better, B=1 and H=16:
-
-| Mask | Head dimension | Sequence length | Custom | SDPA |
-|---|---:|---:|---:|---:|
-| Dense | 64 | 1024 | 1.011 | 0.970 |
-| Dense | 64 | 2048 | 3.489 | 2.830 |
-| Dense | 64 | 4096 | 13.525 | 10.224 |
-| Dense | 128 | 1024 | 2.038 | 1.619 |
-| Dense | 128 | 2048 | 7.097 | 5.626 |
-| Dense | 128 | 4096 | 27.190 | 20.548 |
-| Causal | 64 | 1024 | 0.629 | 0.665 |
-| Causal | 64 | 2048 | 1.966 | 1.748 |
-| Causal | 64 | 4096 | 7.149 | 5.591 |
-| Causal | 128 | 1024 | 1.128 | 1.084 |
-| Causal | 128 | 2048 | 3.876 | 3.344 |
-| Causal | 128 | 4096 | 14.225 | 11.511 |
-
-The sweep covers **24 cases**: batch sizes 1/2, 16 heads, dimensions 64/128, sequence lengths 1024/2048/4096, dense and causal. Custom throughput spans **10.54–12.74 TFLOP/s for dense** and **8.54–12.11 TFLOP/s for causal** backward. Median speedup versus SDPA is **0.81×**.
-
-[All cases](benchmarks/results/bwd.csv)
-
-### Reproduce
-
-```bash
-# run three full sweeps, then take per-case medians
-python -m benchmarks.bench_bwd --csv /tmp/bwd-1.csv
-python -m benchmarks.bench_bwd --csv /tmp/bwd-2.csv
-python -m benchmarks.bench_bwd --csv /tmp/bwd-3.csv
-python -m benchmarks.aggregate_bwd --csv /tmp/bwd-1.csv /tmp/bwd-2.csv /tmp/bwd-3.csv \
-       --out benchmarks/results/bwd.csv
-
-# chart + markdown table for B=1, H=16
-python -m benchmarks.plot_bwd --csv benchmarks/results/bwd.csv --batch 1 --heads 16
-```
-
-## Quick start
-
-### Requirements
-
-- Ubuntu or Debian with `sudo`, Conda on `PATH`, and the NVIDIA CUDA apt repository configured.
-- NVIDIA GPU with compute capability 8.0 or newer. `setup_env.sh` targets sm_86 by default; change `TORCH_CUDA_ARCH_LIST` in the script for another GPU.
-- The setup script installs GCC 11 and CUDA Toolkit 11.8, then creates the Python 3.10 `akku` environment.
-- Tested: Python 3.10, PyTorch 2.7.1+cu118, CUDA 11.8, RTX 3050 6GB Laptop.
-
-### Install
-
-The setup script installs the system packages, creates the Conda environment, installs Python dependencies, and builds the CUDA extension. It uses `sudo` to install apt packages.
-
-```bash
-git clone https://github.com/akshay919191/flashattn-V1.git
-cd flashattn-V1
+git clone https://github.com/akshay919191/flashattn2.git
+cd flashattn2
 bash setup_env.sh
 conda activate akku
+python -m tests.smoke
 ```
 
-`environment.yml` defines the Conda environment, and `requirements.txt` lists the Python dependencies.
+The script creates `akku` from [environment.yml](environment.yml) if needed, then builds the extension in editable mode. An existing `akku` must already have the [Python dependencies](requirements.txt). The script uses the visible GPU's architecture and two build workers by default. It does not install system packages.
 
-### Smoke test
+<details>
+<summary>System prerequisites, custom toolchains and manual builds</summary>
+
+For Ubuntu or Debian with the NVIDIA CUDA package repository configured, the tested toolchain can be installed with
+
+```bash
+sudo apt install gcc-11 g++-11 cuda-nvcc-11-8 cuda-libraries-dev-11-8
+```
+
+The script defaults to `/usr/local/cuda-11.8`, `gcc-11` and `g++-11`. Set `FLASH_CUDA_HOME`, `FLASH_CC` and `FLASH_CXX` for other paths. The toolkit must match your PyTorch CUDA build. Set `TORCH_CUDA_ARCH_LIST` to target a different architecture.
+
+To build manually in a Python 3.10 environment from the repo root, run
+
+```bash
+export CUDA_HOME=/usr/local/cuda-11.8
+export PATH="$CUDA_HOME/bin:$PATH"
+export CC=gcc-11 CXX=g++-11 MAX_JOBS=2
+python -m pip install -r requirements.txt
+python -m pip install -e . --no-build-isolation
+```
+
+Rebuild after editing CUDA headers. To debug, set `FLASH_DEBUG=1` before building. Set `FLASH_FAST_MATH=0` to disable fast math for the installed extension.
+
+</details>
+
+## Use
 
 ```python
 import torch
 from flash_acc_reg import flash_attn
 
-q = torch.randn(2, 16, 1024, 64, device="cuda", dtype=torch.float16)
-k = torch.randn_like(q)
-v = torch.randn_like(q)
+def tensor(heads, length):
+    return torch.randn(2, heads, length, 64, device="cuda",
+                       dtype=torch.float16, requires_grad=True)
 
+q = tensor(8, 129)
+k = tensor(2, 257)
+v = tensor(2, 257)
 out = flash_attn(q, k, v, causal=True)
-print(out.shape)   # torch.Size([2, 16, 1024, 64])
+out.float().square().mean().backward()
+print(out.shape)  # torch.Size([2, 8, 129, 64])
 ```
 
-## API
-
-### High-level autograd wrapper
-
-```python
-from flash_acc_reg import flash_attn
-O = flash_attn(Q, K, V, causal=False)
-```
-
-### Low-level kernel interface
-
-```python
-from flash_acc_reg import _C
-O, L = _C.flash_fwd(Q, K, V, causal)
-```
-
-`L` is the per-row log-sum-exp in natural log (`m + log(l)`, FP32), needed for gradient computation.
-
-### Tensor shapes
-
-```
-Q, O:  [B, H,    Sq,  D]
-K, V:  [B, H_kv, Skv, D]
-L:     [B, H,    Sq]
-```
-
-All tensors must be contiguous. `H_kv` must divide `H`: `H_kv == H` is standard MHA, `H_kv == 1` is MQA.
-
-## Supported inputs
-
-| Property | Status |
+| Input | Contract |
 |---|---|
-| Device | CUDA, compute capability 8.0+ |
-| Dtype | FP16 |
-| Accumulation | FP32 (MMA accumulators and softmax statistics) |
-| Masking | None, or causal (bottom-right aligned) |
-| GQA / MQA | Supported |
-| Cross-attention | Supported (`Sq ≠ Skv`) |
-| Sequence lengths | Any positive `Sq`, `Skv` (ragged tiles handled) |
-| Head dimension | `{32, 64, 80, 96, 128, 160, 192, 224, 256}` |
+| Q and output | `[B, H, Sq, D]` |
+| K and V | `[B, Hkv, Skv, D]` with the same head count and length |
+| Head counts | `Hkv` divides `H`. Use `Hkv = 1` for multi-query attention. |
+| Head dimension | 32, 64, 80, 96, 128, 160, 192, 224 or 256 |
+| Dtype and layout | FP16 on one CUDA device. The wrapper makes strided inputs contiguous. Vector loads require 16-byte alignment. |
+| Mask | Dense by default. Set `causal=True` for bottom-right alignment. No dropout or arbitrary masks. |
 
-Causal masking is aligned to the bottom-right corner: query row `i` attends to keys `0 … i + (Skv − Sq)`, matching FlashAttention-2. For `Sq == Skv` this is the usual lower-triangular mask. When `Sq > Skv`, the leading query rows have no visible key and their output is NaN.
+Lengths must be positive and may end partway through a tile. In causal mode, query row `i` sees keys `j ≤ i + Skv − Sq`. When `Sq > Skv`, the first `Sq − Skv` rows are fully masked. They return **zero output and zero query gradient**. Earlier versions returned NaNs.
 
-Unsupported shapes (wrong head dimension, `H` not divisible by `H_kv`, non-contiguous tensors) raise an error at launch.
+The low-level `_C.flash_fwd(q, k, v, causal)` returns the output and FP32 natural-log log-sum-exp of shape `[B, H, Sq]`, with `-inf` for empty rows. The autograd wrapper saves these tensors for backward.
 
-## Design notes
-
-**Shared memory.** Tiles use a padded row stride of `D + 8` elements to avoid `ldmatrix` bank conflicts. Q is loaded into the same region that later holds K and V: it is read into registers, a barrier is taken, and then K/V overwrite it. The allocation is `max(64, 2·Bc)` rows × `(D + 8)` × 2 bytes.
-
-| `D` | `Bc` | Tile rows | Shared memory per block |
-|---:|---:|---:|---:|
-|  32 | 64 | 128 | 10 KiB |
-|  64 | 64 | 128 | 18 KiB |
-|  80 | 64 | 128 | 22 KiB |
-|  96 | 64 | 128 | 26 KiB |
-| 128 | 64 | 128 | 34 KiB |
-| 160 | 32 |  64 | 21 KiB |
-| 192 | 32 |  64 | 25 KiB |
-| 224 | 32 |  64 | 29 KiB |
-| 256 | 32 |  64 | 33 KiB |
-
-**Occupancy.** GA107 has 100 KiB of shared memory per SM, and CUDA reserves 1 KiB per resident block. Two blocks per SM therefore need at most about 49 KiB each; every configuration above fits, and the launcher requests the maximum shared-memory carveout so the driver actually provides it.
-
-**Large head dimensions.** At `D = 256` each thread holds 128 FP32 output accumulators plus 64 registers of Q fragments, so the register file, not shared memory, is the limiting resource. Check `-Xptxas -v` for spills if you change `Bc` there.
-
-**Causal.** KV tiles beyond a block's last visible key are skipped, and the mask is applied only to tiles that cross the diagonal (checked per warp).
-
-**Ragged lengths.** The launcher selects the full-tile kernel when `Sq % 64 == 0` and `Skv % Bc == 0`. Otherwise it uses a variant with zero-filling `cp.async` loads, key-bound masking and guarded stores.
-
-## Profiling and diagnostics
-
-These commands only measure the kernel; none of them change it. They were used to check register pressure and to find where the remaining gap to SDPA comes from.
-
-### Register and spill counts
-
-Compiling `csrc/flashattn.cu` directly does not instantiate `flashattn_fwd` for a given `Bc`, so `-Xptxas -v` prints nothing for it. Force the instantiations with a probe file instead (run from the repo root, and match the template parameter list of your kernel):
+## Test
 
 ```bash
-cat > /tmp/probe.cu << 'EOF'
-#include "csrc/fwd_kernel.cuh"
-// <Br, Bc, D_PAD, masked, FULL_TILES>
-template __global__ void flashattn_fwd<64, 64, 128, true, true>(
-    const __half*, const __half*, const __half*,
-    __half*, float*, int, int, int, int);
-template __global__ void flashattn_fwd<64, 32, 128, true, true>(
-    const __half*, const __half*, const __half*,
-    __half*, float*, int, int, int, int);
-EOF
-
-nvcc -Xptxas=-v -arch=sm_86 -I. --expt-relaxed-constexpr \
-     /tmp/probe.cu -o /dev/null 2>&1 | grep -E "registers|spill"
+python -m tests.smoke               # 54 small forward and backward cases
+python -m pytest -q tests/test_edges.py
+python -m pytest -q                 # full CUDA suite
 ```
 
-Measured for `D = 128`, causal:
+**787 tests passed** on the tested GPU. The suite checks outputs, log-sum-exp, all three gradients and bitwise repeatability. It includes lengths up to 8,193, partial tiles, GQA/MQA, empty rows, large logits, non-default streams and rejected inputs. [Validation log](benchmarks/results/validation.txt)
 
-| `Bc` | Registers per thread | Spills |
-|---:|---:|---:|
-| 64 | 157 | 0 |
-| 32 | 167 | 0 |
+[Rectangular tests](tests/test_edges.py) build a bottom-right mask explicitly and differentiate an FP32 reference. They use fixed absolute/relative tolerances of 0.002/0.001 for output, 0.006/0.003 for gradients and 0.00002/0.00001 for log-sum-exp. Empty outputs and query gradients must be exactly zero.
 
-The smaller tile uses more registers and spills nothing either way, so it buys nothing here; `Bc = 64` is used for `D = 128`.
+<details>
+<summary>Check memory access, barriers and shared-memory races</summary>
 
-To see whether a tighter register budget (more resident blocks) would force spills, add `-maxrregcount=128` to the same command. This has not been run yet.
-
-### Where the remaining time goes (Nsight Compute)
-
-Profile only the forward kernel on one small, representative shape, not the whole sweep:
+With NVIDIA Compute Sanitizer on `PATH`, run
 
 ```bash
-ncu -k regex:flashattn_fwd -c 3 \
-  --metrics sm__warps_active.avg.pct_of_peak_sustained_active,\
-l1tex__t_sector_hit_rate.pct,\
-sm__pipe_tensor_op_hmma_cycles_active.avg.pct_of_peak_sustained_active,\
-smsp__warp_issue_stalled_barrier_per_warp_active.pct,\
-smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct,\
-smsp__warp_issue_stalled_mio_throttle_per_warp_active.pct \
-  python -m benchmarks.bench_fwd --dims 128 --heads 8 --seqlens 4096 \
-         --causal true --tokens 1 --warmup 1 --iters 2
+for tool in memcheck synccheck racecheck; do
+    compute-sanitizer --error-exitcode 1 --tool "$tool" \
+        --kernel-name kns=flashattn_ python -m tests.smoke || exit 1
+done
 ```
 
-| Metric | What it tells you |
-|---|---|
-| `sm__warps_active` | Achieved occupancy: whether two blocks per SM are actually resident |
-| `sm__pipe_tensor_op_hmma_cycles_active` | How busy the tensor cores are; low means they are waiting on something else |
-| `..._stalled_barrier` | Cost of the `__syncthreads()` calls (two per KV tile) |
-| `..._stalled_long_scoreboard` | Waiting on global or local memory; also shows register spills |
-| `..._stalled_mio_throttle` | Pressure on the shared-memory / `ldmatrix` instruction queue |
-| `l1tex__t_sector_hit_rate` | L1 behaviour; `cp.async.cg` bypasses L1, so a low value is expected for K/V |
+All three checks completed on the 54 smoke cases with zero errors or reported hazards. These checks cover the custom kernels.
 
-If `ncu` rejects a metric name, list the valid ones for your GPU with `ncu --query-metrics`. If it fails with `ERR_NVGPUCTRPERM`, run it with `sudo` or enable profiling for non-admin users in the NVIDIA driver settings.
+</details>
 
-## Project layout
+## Benchmarks
 
-```
-flashattn-V1/
-├── csrc/
-│   ├── fwd_kernel.cuh     # forward kernel (MMA, online softmax, masking)
-│   ├── fwd_launch.cuh     # Bc dispatch, smem sizing, launch config
-│   ├── bwd_kernel.cuh     # backward kernels (baseline)
-│   ├── bwd_launch.cuh     # backward dispatch
-│   ├── mma_helpers.cuh    # ldmatrix, tile loaders, pack helpers
-│   ├── flashattn.cu       # entry points
-│   └── bindings.cpp       # pybind11 module
-├── flash_acc_reg/
-│   ├── __init__.py        # compiled extension or JIT fallback
-│   ├── _jit.py
-│   └── ops.py             # autograd wrapper and input validation
-├── tests/
-├── docs/figures/          # forward and backward benchmark charts
-└── benchmarks/
-    ├── bench_fwd.py       # forward sweep vs SDPA
-    ├── plot_fwd.py        # chart + markdown table from the sweep CSV
-    ├── bench_bwd.py       # backward sweep vs SDPA
-    ├── plot_bwd.py        # chart + markdown table from the sweep CSV
-    ├── aggregate_bwd.py   # median across repeated backward sweeps
-    └── results/           # recorded forward and backward sweep data
-        ├── fwd.csv
-        └── bwd.csv
-```
+The main sweep compares the tuned kernels, [original revision 3702610](https://github.com/akshay919191/flashattn2/commit/3702610f2cabb286587b46b09a4ec9f23818f785) and PyTorch's forced Flash SDPA backend on the same GPU and inputs. Each pass covers batch 1, eight heads, three sequence lengths, three head dimensions and two masks.
 
-## Build options
+| Pass | vs original | vs Flash SDPA | Faster than original | Faster than Flash SDPA |
+|---|---:|---:|---:|---:|
+| Forward | 1.048× | 1.059× | 18 / 18 | 17 / 18 |
+| Backward | 1.032× | 0.815× | 17 / 18 | 0 / 18 |
 
-| Variable | Default | Effect |
-|---|---|---|
-| `TORCH_CUDA_ARCH_LIST` | Detected from GPU by `setup.py`; `setup_env.sh` sets `"8.6"` | Target arch(s), e.g. `"8.0;8.6"` |
-| `FLASH_DEBUG` | `0` | `1` → `-O0 -G` for `compute-sanitizer` / `cuda-gdb` |
-| `FLASH_FAST_MATH` | `1` | `0` → disable `--use_fast_math` |
+Speedup is reference latency divided by tuned latency, summarized by the median of the per-case ratios. Ratios above 1 favor the tuned kernels. One backward case tied the original. Small differences are sensitive to laptop clock and power changes.
 
-## Clean rebuild
+![Forward throughput for dense and causal attention at head dimensions 64, 128 and 256](docs/figures/fwd.png)
+
+![Backward throughput for dense and causal attention at head dimensions 64, 128 and 256](docs/figures/bwd.png)
+
+At D = 256, eight warps split the key rows for dK/dV. A two-stage pipeline fits under the GPU's shared-memory limit by permuting 16-byte chunks within rows. Both gradient kernels still recompute scores. [Tile choices, memory accounting and remaining bottlenecks](docs/kernels.md)
+
+[Main CSV](benchmarks/results/compare.csv) · [Individual timings and environment](benchmarks/results/compare.json) · [Other dimensions](benchmarks/results/extra.csv) · [Supplemental timings](benchmarks/results/extra.json)
+
+The supplemental sweep covers the six remaining dimensions at N = 2,048 with automatic SDPA backend selection. On this setup PyTorch's Flash backend rejected training at D = 224. Dense forward at D = 224 was about 1.5% slower than the original. These results are separate from the table and charts.
+
+### Reproduce
 
 ```bash
-conda activate akku
-export CUDA_HOME=/usr/local/cuda-11.8
-export PATH="$CUDA_HOME/bin:$PATH"
-export CUDAHOSTCXX=/usr/bin/g++-11
-export TORCH_CUDA_ARCH_LIST="8.6"  # change this for a different GPU
-pip uninstall -y flash-acc-reg
-rm -rf build *.egg-info
-find . -name '*.so' -delete
-rm -rf ~/.cache/torch_extensions/*/flash_acc_reg_jit
-pip install -e . --no-build-isolation
+# Quick comparison with the installed PyTorch Flash backend
+python -m benchmarks.compare --dims 64 --seqlens 1024 --iters 9
+
+# Rebuild the original commit in a temporary directory and regenerate results
+bash benchmarks/reproduce.sh
+
+# Redraw the charts from the recorded data without running CUDA
+python -m benchmarks.plot
 ```
 
-## Troubleshooting
+The reproduction script requires Git history containing `3702610`. It leaves the current checkout on its branch. The standalone benchmark supports `--sdpa-backend auto` for shapes unsupported by Flash SDPA.
 
-| Symptom | Fix |
-|---|---|
-| `nvcc not found` | Add CUDA Toolkit `bin/` to `PATH` |
-| PyTorch/CUDA version mismatch | Compare `nvcc --version` with `torch.version.cuda` |
-| `unsupported D_PAD` / head-dim error | `D` must be in the table under [Supported inputs](#supported-inputs) |
-| NaN in the first rows of `O` | Causal with `Sq > Skv`: those rows have no visible key |
-| Old behavior after editing CUDA | Clean build and JIT cache, then reinstall |
+<details>
+<summary>Timing protocol</summary>
+
+Each case uses five warmup calls per implementation and 21 CUDA-event samples. The benchmark rotates execution order, clears a 16 MiB scratch buffer before each timed region, and reports the median. Raw timings are in milliseconds. Backward excludes forward and uses a retained graph for PyTorch. The custom measurement calls the extension directly.
+
+Reported TFLOP/s uses `4 × B × H × N² × D` for forward and `10 × B × H × N² × D` for backward, halved for causal attention. These are effective operation counts. They exclude extra recomputation and masking overhead. Older `fwd.csv` and `bwd.csv` files used other protocols and do not feed the charts.
+
+</details>
 
 ## References
 
-- Dao et al., *FlashAttention*, NeurIPS 2022.
-- Dao, *FlashAttention-2*, ICLR 2024.
-- NVIDIA, [Ampere Tuning Guide — Occupancy](https://docs.nvidia.com/cuda/archive/12.5.1/ampere-tuning-guide/index.html#occupancy).
+- [FlashAttention](https://arxiv.org/abs/2205.14135) and [FlashAttention-2](https://arxiv.org/abs/2307.08691)
+- [FlashAttention API and mask conventions](https://github.com/Dao-AILab/flash-attention)
+- [NVIDIA Ampere tuning guide](https://docs.nvidia.com/cuda/archive/12.5.1/ampere-tuning-guide/index.html)

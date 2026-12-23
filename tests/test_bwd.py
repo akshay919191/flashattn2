@@ -1,56 +1,18 @@
-"""Backward correctness tests: flash_acc_reg._C.flash_bwd vs fp32 autograd through SDPA.
-
-Run:  pytest -v test_bwd.py
-Assumptions (edit the ADAPTER section if yours differ):
-  * flash_fwd(Q,K,V[,causal]) -> (O, L)
-  * flash_bwd(Q,K,V,O,dO,L[,causal]) -> (dQ, dK, dV)
-"""
+"""Compare the CUDA backward pass with float32 PyTorch SDPA."""
 import pytest
 import torch
 import torch.nn.functional as F
-import os, sys
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-from flash_acc_reg import _C as ext
 
-
-def _call(fn, *args, causal):
-    """Your Python binding may or may not expose `causal`; try kwarg, then positional, then omit (non-causal only)."""
-    try:
-        return fn(*args, causal=causal)
-    except TypeError:
-        pass
-    try:
-        return fn(*args, causal)
-    except TypeError:
-        if causal:
-            raise RuntimeError("flash_fwd/flash_bwd binding has no `causal` argument")
-        return fn(*args)
-
-
-def fwd_raw(q, k, v, causal):          # -> (O, L)
-    return _call(ext.flash_fwd, q, k, v, causal=causal)
-
-
-def bwd_raw(q, k, v, o, do, L, causal):  # -> (dQ, dK, dV)
-    return _call(ext.flash_bwd, q, k, v, o, do, L, causal=causal)
-
-def run_fwd(q, k, v, causal):
-    O, L = fwd_raw(q, k, v, causal)[:2]
-    return O, L
-
-
-def run_bwd(q, k, v, o, do, L, causal):
-    dq, dk, dv = bwd_raw(q, k, v, o, do, L, causal)[:3]
-    return dq, dk, dv
-
+if torch.cuda.is_available():
+    from flash_acc_reg import _C as ext
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
 
-DTYPES = [torch.float16]  # kernel is fp16-only (add torch.bfloat16 if you add support)
+DTYPES = [torch.float16]
 HEAD_DIMS = [32, 64, 80, 96, 128, 160, 192, 224, 256]
 SEQLENS = [1, 7, 33, 64, 100, 127, 128, 129, 255, 333, 512, 1000, 1024, 2048, 4095, 4096]
-REL_FLOOR = {torch.float16: 2e-3, torch.bfloat16: 1.6e-2}  # relative to max|ref|
+REL_FLOOR = {torch.float16: 2e-3}  # relative to max|ref|
 
 
 def make_qkvdo(B, H, N, D, dtype, seed=0):
@@ -82,8 +44,8 @@ def test_bwd(N, D, causal, dtype):
     B, H = (2, 4) if N <= 1024 else (1, 2)
     q, k, v, do = make_qkvdo(B, H, N, D, dtype)
 
-    o, L = run_fwd(q, k, v, causal)
-    dq, dk, dv = run_bwd(q, k, v, o, do, L, causal)
+    o, L = ext.flash_fwd(q, k, v, causal)
+    dq, dk, dv = ext.flash_bwd(q, k, v, o, do, L, causal)
 
     for name, g, ref in (("dQ", dq, q), ("dK", dk, k), ("dV", dv, v)):
         assert g.shape == ref.shape, f"{name} shape {g.shape} != {ref.shape}"
@@ -97,25 +59,18 @@ def test_bwd(N, D, causal, dtype):
 
 
 def test_bwd_deterministic_dkdv():
-    """dK/dV should be bitwise reproducible; dQ may use atomics, so only check closeness."""
+    """Each gradient tile has one owner, including dK and dV."""
     q, k, v, do = make_qkvdo(2, 4, 1024, 128, torch.float16)
-    o, L = run_fwd(q, k, v, True)
-    a = run_bwd(q, k, v, o, do, L, True)
-    b = run_bwd(q, k, v, o, do, L, True)
-    torch.testing.assert_close(a[0].float(), b[0].float(), atol=1e-2, rtol=1e-2)
-    torch.testing.assert_close(a[1].float(), b[1].float(), atol=1e-2, rtol=1e-2)
-    torch.testing.assert_close(a[2].float(), b[2].float(), atol=1e-2, rtol=1e-2)
+    o, L = ext.flash_fwd(q, k, v, True)
+    a = ext.flash_bwd(q, k, v, o, do, L, True)
+    b = ext.flash_bwd(q, k, v, o, do, L, True)
+    for first, second in zip(a, b):
+        assert torch.equal(first, second)
 
 
-@pytest.mark.parametrize("D", [7, 257, 264])
+@pytest.mark.parametrize("D", [7, 8, 48, 72, 112, 248, 257, 264])
 def test_bwd_rejects_bad_headdim(D):
     q = torch.randn(1, 1, 64, D, device="cuda", dtype=torch.float16)
     L = torch.zeros(1, 1, 64, device="cuda", dtype=torch.float32)
-    with pytest.raises(Exception):
-        run_bwd(q, q, q, q, q, L, False)
-
-
-if __name__ == "__main__":
-    # `python <this file> [pytest args]`, e.g. `python test_fwd.py -k "causal and 128"`
-    import sys
-    sys.exit(pytest.main([__file__, "-v", "-x", "--tb=short", *sys.argv[1:]]))
+    with pytest.raises(RuntimeError, match="head dimension|D must"):
+        ext.flash_bwd(q, q, q, q, q, L, False)

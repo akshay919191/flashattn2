@@ -1,5 +1,3 @@
-
-
 #include "fwd_launch.cuh"
 #include "bwd_launch.cuh"
 
@@ -9,18 +7,9 @@
 #include <vector>
 
 
-static int select_d_pad(int d) {
-    if (d <=  32) return  32;
-    if (d <=  64) return  64;
-    if (d <=  80) return  80;
-    if (d <=  96) return  96;
-    if (d <= 128) return 128;
-    if (d <= 160) return 160;
-    if (d <= 192) return 192;
-    if (d <= 224) return 224;
-    if (d <= 256) return 256;
-    TORCH_CHECK(false, "head dimension must be <= 256");
-    return 0;
+static void check_alignment(const torch::Tensor& t) {
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0,
+                "FP16 data must be 16-byte aligned");
 }
 
 static void check_qkv(
@@ -42,6 +31,7 @@ static void check_qkv(
     TORCH_CHECK(V.dim() == 4, "V must have shape [B,H,Skv,D]");
     TORCH_CHECK(Q.device() == K.device(), "Q and K must be on the same CUDA device");
     TORCH_CHECK(Q.device() == V.device(), "Q and V must be on the same CUDA device");
+    TORCH_CHECK(K.size(1) == V.size(1), "K and V head counts must match");
     TORCH_CHECK(Q.size(0) == K.size(0),   "Q and K batch dimensions must match");
     TORCH_CHECK(Q.size(0) == V.size(0),   "Q and V batch dimensions must match");
     TORCH_CHECK(K.size(2) == V.size(2),   "K and V sequence lengths must match");
@@ -57,12 +47,13 @@ static void check_qkv(
     TORCH_CHECK(K.size(2) > 0, "Skv must be positive");
     TORCH_CHECK(Q.size(3) > 0, "D must be positive");
     TORCH_CHECK(Q.size(3) <= 256, "D must be <= 256");
-    TORCH_CHECK(Q.size(0) <= std::numeric_limits<int>::max(), "B is too large");
+    TORCH_CHECK(Q.size(0) <= 65535, "batch too large for grid.z");
     TORCH_CHECK(Q.size(1) <= 65535, "H is too large");
-    TORCH_CHECK(Q.size(2) <= std::numeric_limits<int>::max(), "Sq is too large");
-    TORCH_CHECK(K.size(2) <= std::numeric_limits<int>::max(), "Skv is too large");
-    TORCH_CHECK((Q.size(2) + 63) / 64 <= 65535,
-                "Sq requires too many forward tiles");
+    constexpr int max_length = std::numeric_limits<int>::max() - 128;
+    TORCH_CHECK(Q.size(2) <= max_length && K.size(2) <= max_length, "sequence too long");
+    check_alignment(Q);
+    check_alignment(K);
+    check_alignment(V);
 }
 
 static void check_backward_inputs(
@@ -86,6 +77,7 @@ static void check_backward_inputs(
     TORCH_CHECK(O.is_contiguous(),  "O must be contiguous");
     TORCH_CHECK(dO.is_contiguous(), "dO must be contiguous");
     TORCH_CHECK(L.is_contiguous(),  "L must be contiguous");
+    check_alignment(dO);
     TORCH_CHECK(O.sizes()  == Q.sizes(), "O shape must match Q");
     TORCH_CHECK(dO.sizes() == Q.sizes(), "dO shape must match Q");
     TORCH_CHECK(L.dim() == 3, "L must have shape [B,H,Sq]");
@@ -103,7 +95,7 @@ std::vector<torch::Tensor> flash_fwd_cuda(
 ) {
     check_qkv(Q, K, V);
     c10::cuda::CUDAGuard device_guard(Q.device());
-    const int d_pad = select_d_pad(static_cast<int>(Q.size(3)));
+    const int d_pad = static_cast<int>(Q.size(3));
     if (causal) return dispatch_fwd<true> (d_pad, Q, K, V);
     return             dispatch_fwd<false>(d_pad, Q, K, V);
 }
@@ -119,7 +111,7 @@ std::vector<torch::Tensor> flash_bwd_cuda(
 ) {
     check_backward_inputs(Q, K, V, O, dO, L);
     c10::cuda::CUDAGuard device_guard(Q.device());
-    const int d_pad = select_d_pad(static_cast<int>(Q.size(3)));
+    const int d_pad = static_cast<int>(Q.size(3));
     if (causal) return dispatch_bwd<true> (d_pad, Q, K, V, O, dO, L);
     return             dispatch_bwd<false>(d_pad, Q, K, V, O, dO, L);
 }

@@ -17,6 +17,7 @@ static void launch_bwd_dkdv(
     torch::Tensor& dK, torch::Tensor& dV, cudaStream_t stream)
 {
     constexpr size_t smem = flashattn_bwd_dkdv_smem_bytes<Bq, NS, D_PAD>();
+    static_assert(smem <= 99 * 1024, "shared memory exceeds sm_86 block limit");
     const int B   = static_cast<int>(Q.size(0));
     const int H   = static_cast<int>(Q.size(1));
     const int Sq  = static_cast<int>(Q.size(2));
@@ -30,7 +31,7 @@ static void launch_bwd_dkdv(
         kernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
 
     dim3 grid((Skv + 63) / 64, Hkv, B);
-    kernel<<<grid, dim3(128), smem, stream>>>(
+    kernel<<<grid, dim3(256), smem, stream>>>(
         reinterpret_cast<const __half*>(Q.data_ptr<at::Half>()),
         reinterpret_cast<const __half*>(K.data_ptr<at::Half>()),
         reinterpret_cast<const __half*>(V.data_ptr<at::Half>()),
@@ -49,6 +50,7 @@ static void launch_bwd_dq(
     torch::Tensor& dQ, cudaStream_t stream)
 {
     constexpr size_t smem = flashattn_bwd_dq_smem_bytes<Bc, D_PAD>();
+    static_assert(smem <= 99 * 1024, "shared memory exceeds sm_86 block limit");
     const int B   = static_cast<int>(Q.size(0));
     const int H   = static_cast<int>(Q.size(1));
     const int Sq  = static_cast<int>(Q.size(2));
@@ -87,7 +89,6 @@ static std::vector<torch::Tensor> launch_bwd_impl(
 
     TORCH_CHECK(actual_D == D_PAD, "head dim ", actual_D, " != D_PAD ", D_PAD);
     TORCH_CHECK(Hkv > 0 && H % Hkv == 0, "num_heads must be a multiple of num_kv_heads");
-    TORCH_CHECK(B <= 65535, "batch too large for grid.z");
     const int64_t total_rows_64 = static_cast<int64_t>(B) * H * Sq;
     TORCH_CHECK(total_rows_64 <= std::numeric_limits<int>::max(), "B*H*Sq is too large");
     const int total_rows = static_cast<int>(total_rows_64);
@@ -103,7 +104,7 @@ static std::vector<torch::Tensor> launch_bwd_impl(
 
     const int rows_per_block = 4;
     flashattn_bwd_preprocess<D_PAD>
-        <<<(total_rows + rows_per_block - 1) / rows_per_block, dim3(128), 0, stream>>>(
+        <<<(total_rows_64 + rows_per_block - 1) / rows_per_block, dim3(128), 0, stream>>>(
             reinterpret_cast<const __half*>(O.data_ptr<at::Half>()),
             reinterpret_cast<const __half*>(dO.data_ptr<at::Half>()),
             L.data_ptr<float>(), Delta.data_ptr<float>(), L2.data_ptr<float>(),
@@ -131,15 +132,15 @@ static std::vector<torch::Tensor> dispatch_bwd(
 {
     switch (d_pad) {
         case  32: return launch_bwd_impl< 32, 64, 2, 32, Masked>(Q, K, V, O, dO, L);
-        case  64: return launch_bwd_impl< 64, 32, 2, 32, Masked>(Q, K, V, O, dO, L);
-        case  80: return launch_bwd_impl< 80, 32, 2, 32, Masked>(Q, K, V, O, dO, L);
-        case  96: return launch_bwd_impl< 96, 16, 2, 32, Masked>(Q, K, V, O, dO, L);
-        case 128: return launch_bwd_impl<128, 16, 1, 16, Masked>(Q, K, V, O, dO, L);
-        case 160: return launch_bwd_impl<160, 16, 2, 16, Masked>(Q, K, V, O, dO, L);
-        case 192: return launch_bwd_impl<192, 16, 2, 16, Masked>(Q, K, V, O, dO, L);
+        case  64: return launch_bwd_impl< 64, 32, 2, Masked ? 32 : 16, Masked>(Q, K, V, O, dO, L);
+        case  80: return launch_bwd_impl< 80, 64, 2, 32, Masked>(Q, K, V, O, dO, L);
+        case  96: return launch_bwd_impl< 96, 64, 2, 16, Masked>(Q, K, V, O, dO, L);
+        case 128: return launch_bwd_impl<128, 32, 2, 32, Masked>(Q, K, V, O, dO, L);
+        case 160: return launch_bwd_impl<160, 32, 2, 16, Masked>(Q, K, V, O, dO, L);
+        case 192: return launch_bwd_impl<192, 32, 2, 16, Masked>(Q, K, V, O, dO, L);
         case 224: return launch_bwd_impl<224, 16, 2, 16, Masked>(Q, K, V, O, dO, L);
-        case 256: return launch_bwd_impl<256, 16, 1, 16, Masked>(Q, K, V, O, dO, L);
+        case 256: return launch_bwd_impl<256, 16, 2, 16, Masked>(Q, K, V, O, dO, L);
     }
-    TORCH_CHECK(false, "unsupported D_PAD");
+    TORCH_CHECK(false, "unsupported head dimension ", d_pad);
     return {};
 }

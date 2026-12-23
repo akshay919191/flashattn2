@@ -21,9 +21,9 @@ __device__ __forceinline__ void load_tile_guarded(
             const bool ok  = grow < rows_total;
             const __half* src = gbase + static_cast<size_t>(ok ? grow : 0) * D_PAD + c;
             const uint32_t dst =
-                smem_tile + static_cast<uint32_t>((r * STRIDE + c) * sizeof(__half));
+                smem_tile + static_cast<uint32_t>((r * STRIDE + tile_column<D_PAD, STRIDE>(r, c)) * sizeof(__half));
             const int src_bytes = ok ? 16 : 0;
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
                          :: "r"(dst), "l"(src), "r"(src_bytes) : "memory");
         }
     }
@@ -80,7 +80,8 @@ flashattn_fwd(
     const int lane4 = lane & 3;
     const int lane16 = lane & 15;
 
-    const int tileid    = blockIdx.x;
+    // Schedule the longest causal blocks first to reduce the tail.
+    const int tileid    = masked ? gridDim.x - 1 - blockIdx.x : blockIdx.x;
     const int headid    = blockIdx.y;
     const int batchid   = blockIdx.z;
     const int num_heads = gridDim.y;
@@ -106,7 +107,7 @@ flashattn_fwd(
 
     const int q_block_start = tileid * Br;
 
-    // Bottom-right causal alignment (same as the kStages kernel):
+    // Bottom-right causal alignment:
     // query row i may see keys 0 .. i + (Skv - Sq).
     const int kv_off = Skv - Sq;
     int kv_end = Skv;
@@ -209,22 +210,7 @@ flashattn_fwd(
             }
         }
 
-        // V_j has landed; every warp finished reading K_j, so K can be overwritten
-        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
-        __syncthreads();
-
-        // K_{j+1} streams in while we do softmax + P V_j
-        const int next_kv_tile = kv_tile + 1;
-        if (next_kv_tile < kv_tiles_to_process) {
-            load_tile_dispatch<Bc, D_PAD, K_STRIDE, FULL_TILES>(Kptr, K0, tid, next_kv_tile, Skv);
-            asm volatile("cp.async.commit_group;\n");
-        }
-
         const int kv_start = kv_tile * Bc;
-
-        // S = Q K^T * scale * log2(e)
-        #pragma unroll
-        for (int i = 0; i < Bk * 4; ++i) S_frag[i] *= scale_log2;
 
         // Mask keys past the end of K/V (ragged last tile).
         if constexpr (!FULL_TILES) {
@@ -264,8 +250,8 @@ flashattn_fwd(
         local_max1 = fmaxf(local_max1, __shfl_xor_sync(0xffffffffu, local_max1, 1, 4));
         local_max1 = fmaxf(local_max1, __shfl_xor_sync(0xffffffffu, local_max1, 2, 4));
 
-        const float new_max0 = fmaxf(m_frag[0], local_max0);
-        const float new_max1 = fmaxf(m_frag[1], local_max1);
+        const float new_max0 = fmaxf(m_frag[0], local_max0 * scale_log2);
+        const float new_max1 = fmaxf(m_frag[1], local_max1 * scale_log2);
         // A row with no visible key yet has max == -inf; subtract 0 instead so
         // exp2f(-inf - -inf) never produces NaN (or a bogus probability of 1).
         const float use_max0 = (new_max0 == -INFINITY) ? 0.0f : new_max0;
@@ -282,18 +268,29 @@ flashattn_fwd(
         m_frag[0] = new_max0;
         m_frag[1] = new_max1;
 
+        // V_j has landed; every warp finished reading K_j, so K can be overwritten
+        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        __syncthreads();
+
+        // K_{j+1} streams in while we do softmax + P V_j
+        const int next_kv_tile = kv_tile + 1;
+        if (next_kv_tile < kv_tiles_to_process) {
+            load_tile_dispatch<Bc, D_PAD, K_STRIDE, FULL_TILES>(Kptr, K0, tid, next_kv_tile, Skv);
+            asm volatile("cp.async.commit_group;\n");
+        }
+
         float tile_sum0 = 0.0f, tile_sum1 = 0.0f;
 
         #pragma unroll
         for (int kb = 0; kb < Bk; kb += 2) {
-            const float p0 = exp2f(S_frag[ kb    * 4 + 0] - use_max0);
-            const float p1 = exp2f(S_frag[ kb    * 4 + 1] - use_max0);
-            const float p2 = exp2f(S_frag[ kb    * 4 + 2] - use_max1);
-            const float p3 = exp2f(S_frag[ kb    * 4 + 3] - use_max1);
-            const float p4 = exp2f(S_frag[(kb+1) * 4 + 0] - use_max0);
-            const float p5 = exp2f(S_frag[(kb+1) * 4 + 1] - use_max0);
-            const float p6 = exp2f(S_frag[(kb+1) * 4 + 2] - use_max1);
-            const float p7 = exp2f(S_frag[(kb+1) * 4 + 3] - use_max1);
+            const float p0 = exp2f(S_frag[ kb    * 4 + 0] * scale_log2 - use_max0);
+            const float p1 = exp2f(S_frag[ kb    * 4 + 1] * scale_log2 - use_max0);
+            const float p2 = exp2f(S_frag[ kb    * 4 + 2] * scale_log2 - use_max1);
+            const float p3 = exp2f(S_frag[ kb    * 4 + 3] * scale_log2 - use_max1);
+            const float p4 = exp2f(S_frag[(kb+1) * 4 + 0] * scale_log2 - use_max0);
+            const float p5 = exp2f(S_frag[(kb+1) * 4 + 1] * scale_log2 - use_max0);
+            const float p6 = exp2f(S_frag[(kb+1) * 4 + 2] * scale_log2 - use_max1);
+            const float p7 = exp2f(S_frag[(kb+1) * 4 + 3] * scale_log2 - use_max1);
 
             tile_sum0 += p0 + p1 + p4 + p5;
             tile_sum1 += p2 + p3 + p6 + p7;
@@ -323,21 +320,22 @@ flashattn_fwd(
             }
         }
 
-        tile_sum0 += __shfl_xor_sync(0xffffffffu, tile_sum0, 1, 4);
-        tile_sum0 += __shfl_xor_sync(0xffffffffu, tile_sum0, 2, 4);
-        tile_sum1 += __shfl_xor_sync(0xffffffffu, tile_sum1, 1, 4);
-        tile_sum1 += __shfl_xor_sync(0xffffffffu, tile_sum1, 2, 4);
-
         l_frag[0] = l_frag[0] * alpha0 + tile_sum0;
         l_frag[1] = l_frag[1] * alpha1 + tile_sum1;
     }
+
+    // Each lane kept a partial denominator. Reduce once after the last tile.
+    l_frag[0] += __shfl_xor_sync(0xffffffffu, l_frag[0], 1, 4);
+    l_frag[0] += __shfl_xor_sync(0xffffffffu, l_frag[0], 2, 4);
+    l_frag[1] += __shfl_xor_sync(0xffffffffu, l_frag[1], 1, 4);
+    l_frag[1] += __shfl_xor_sync(0xffffffffu, l_frag[1], 2, 4);
 
     // Epilogue: normalize once, guard ragged rows, convert base-2 max to natural-log LSE.
     const int row0 = q_block_start + warp * 16 + lane / 4;
     const int row1 = row0 + 8;
     const int col0 = lane4 * 2;
-    const float inv_l0 = 1.0f / l_frag[0];
-    const float inv_l1 = 1.0f / l_frag[1];
+    const float inv_l0 = (masked && l_frag[0] == 0.0f) ? 0.0f : 1.0f / l_frag[0];
+    const float inv_l1 = (masked && l_frag[1] == 0.0f) ? 0.0f : 1.0f / l_frag[1];
 
     #pragma unroll
     for (int vs = 0; vs < Dv; ++vs) {
