@@ -1,10 +1,8 @@
---extra-index-url https://download.pytorch.org/whl/cu118
-torch==2.7.1+cu118
-
-setuptools==84.0.0
-wheel==0.48.0
-ninja==1.13.0
-packaging>=23.0
-
-pytest==9.1.1
-matplotlib==3.10.8
+# Install the CUDA build of PyTorch appropriate for your system first.
+torch>=2.3
+setuptools>=64
+wheel
+packaging>=23
+ninja>=1.11
+pytest>=7
+matplotlib>=3.7

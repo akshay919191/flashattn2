@@ -20,9 +20,7 @@ def plot(rows, direction, out, backend):
     if len(index) != len(subset) or len(index) != 2 * len(dims) * len(lengths):
         raise ValueError("Expected one complete sweep with both masks")
     label = "PyTorch Flash SDPA" if backend == "flash" else "PyTorch SDPA"
-    series = [("custom", "Tuned", "#047968"), ("sdpa", label, "#3857af")]
-    if "baseline_ms" in subset[0]:
-        series.insert(0, ("baseline", "Original", "#9caec1"))
+    series = [("flash", "flash-acc-reg", "#047968"), ("sdpa", label, "#3857af")]
     width = 0.78 / len(series)
     ink = "#132942"
     fig, axes = plt.subplots(2, len(dims), squeeze=False, sharey=True,

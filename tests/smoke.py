@@ -8,7 +8,10 @@ def main():
     torch.manual_seed(42)
     count = 0
     for d in [32, 64, 80, 96, 128, 160, 192, 224, 256]:
-        for sq, sk in [(64, 128), (65, 63), (1, 17)]:
+        shapes = [(64, 128), (65, 63), (1, 17)]
+        if d in (64, 128, 192, 256):
+            shapes.append((576, 512))
+        for sq, sk in shapes:
             for causal in (False, True):
                 args = tuple(torch.randn(1, h, n, d, device="cuda", dtype=torch.float16,
                                          requires_grad=True)

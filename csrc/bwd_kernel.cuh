@@ -62,6 +62,7 @@ __global__ void flashattn_bwd_preprocess(
     const float*  __restrict__ L,
           float*  __restrict__ Delta,
           float*  __restrict__ L2,
+    float* __restrict__ dQacc,
     int actual_D,
     int total_q_rows
 ) {
@@ -78,6 +79,14 @@ __global__ void flashattn_bwd_preprocess(
         const __half* o_row  = O  + static_cast<size_t>(row) * actual_D;
         const __half* do_row = dO + static_cast<size_t>(row) * actual_D;
 
+        // Clear one row's worth of the packed FP32 workspace per warp.
+        if (dQacc) {
+            auto dst = reinterpret_cast<float4*>(dQacc + static_cast<size_t>(row) * D_PAD);
+            #pragma unroll
+            for (int i = lane; i < D_PAD / 4; i += 32)
+                dst[i] = make_float4(0, 0, 0, 0);
+        }
+
         float sum = 0.0f;
         for (int col = lane; col < actual_D; col += 32)
             sum += __half2float(o_row[col]) * __half2float(do_row[col]);
@@ -92,6 +101,32 @@ __global__ void flashattn_bwd_preprocess(
             Delta[row] = sum;
             L2[row]    = (l == -INFINITY) ? INFINITY : l * kLog2e;
         }
+    }
+}
+
+// The workspace holds one [4,32] register dump per 16x8 MMA result.
+// Each thread loads four adjacent lanes and restores two rows of eight halves.
+template<int D>
+__global__ void flashattn_bwd_unpack(const float* __restrict__ partial,
+                                    __half* __restrict__ dQ, int total_rows) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t tile = idx / 8;
+    const size_t row = (tile / (D / 8)) * 16 + (idx % 8);
+    if (row >= static_cast<size_t>(total_rows)) return;
+    const int col = (tile % (D / 8)) * 8;
+    const float* src = partial + tile * 128 + (idx % 8) * 4;
+    const float scale = 1.0f / sqrtf(static_cast<float>(D));
+    #pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const float4 even = *reinterpret_cast<const float4*>(src + r * 64);
+        const float4 odd = *reinterpret_cast<const float4*>(src + r * 64 + 32);
+        const uint4 packed = make_uint4(
+            pack_float2_to_half2_u32(even.x * scale, odd.x * scale),
+            pack_float2_to_half2_u32(even.y * scale, odd.y * scale),
+            pack_float2_to_half2_u32(even.z * scale, odd.z * scale),
+            pack_float2_to_half2_u32(even.w * scale, odd.w * scale));
+        auto dst = dQ + (static_cast<size_t>(row) + r * 8) * D + col;
+        *reinterpret_cast<uint4*>(dst) = packed;
     }
 }
 
@@ -342,10 +377,11 @@ __host__ __device__ constexpr int kv_stride() {
     return (D == 192 || D == 256) ? D : D + 8;
 }
 
-template<int Bq, int NS, int D_PAD>
+template<int Bq, int NS, int D_PAD, bool Fused>
 __host__ __device__ constexpr size_t flashattn_bwd_dkdv_smem_bytes() {
     return static_cast<size_t>(2 * 64 + 2 * NS * Bq) * kv_stride<D_PAD>() * sizeof(__half)
-         + static_cast<size_t>(2 * NS * Bq) * sizeof(float);
+         + static_cast<size_t>(2 * NS * Bq) * sizeof(float)
+         + (Fused ? Bq * 72 * sizeof(__half) : 0);
 }
 
 __device__ __forceinline__ uint32_t transpose8(uint32_t x) {
@@ -354,7 +390,7 @@ __device__ __forceinline__ uint32_t transpose8(uint32_t x) {
     return y;
 }
 
-template<int Bq, int NS, int D_PAD, bool masked, bool FULL_TILES>
+template<int Bq, int NS, int D_PAD, bool masked, bool FULL_TILES, bool Fused>
 __global__ void __launch_bounds__(256, 1)
 flashattn_bwd_dkdv(
     const __half* __restrict__ Q,
@@ -365,6 +401,7 @@ flashattn_bwd_dkdv(
     const float*  __restrict__ Delta,
           __half* __restrict__ dK,
           __half* __restrict__ dV,
+          float*  __restrict__ dQacc,
     const int actual_D,
     const int Skv,
     const int Sq,
@@ -374,6 +411,7 @@ flashattn_bwd_dkdv(
     using flashattn_bwd_detail::mma_m16n8k16;
     using flashattn_bwd_detail::load_stats_tile;
 
+    static_assert(!Fused || FULL_TILES, "packed dQ requires full query tiles");
     constexpr int Bkv = 64;
     static_assert(Bq >= 16 && Bq % 16 == 0 && Bq <= 128, "Bq must be a multiple of 16, <= 128");
     static_assert(NS == 1 || NS == 2, "NS must be 1 or 2");
@@ -439,6 +477,8 @@ flashattn_bwd_dkdv(
     const float* L2s_f  = reinterpret_cast<const float*>(smem_raw + STAT_OFF);
     const float* Ds_f   = L2s_f + NS * Bq;
 
+    constexpr int DS_STRIDE = 72;
+    const uint32_t ds_tile = Ds0 + NS * Bq * sizeof(float);
     // Only unpadded rows start on 128-byte boundaries. Apply the same
     // permutation as the async loader within each group of 64 features.
     auto fragment_offset = [&](uint32_t base, int chunk) {
@@ -489,8 +529,9 @@ flashattn_bwd_dkdv(
     const int key = kvrow + lane4 * 2;
 
     // Keep the stationary operands in registers when the head is small
-    // enough. Larger heads need those registers for FP32 gradient tiles.
-    constexpr bool cache_kv = D_PAD <= 160;
+    // enough. For causal D=64, reloading the operands lets two fused
+    // blocks fit within the register budget instead of one.
+    constexpr bool cache_kv = D_PAD <= 160 && !(Fused && masked && D_PAD == 64);
     uint32_t kb[cache_kv ? Dk : 1][2], vb[cache_kv ? Dk : 1][2];
     if constexpr (cache_kv) {
         #pragma unroll
@@ -507,6 +548,8 @@ flashattn_bwd_dkdv(
     for (int step = 0; step < total_steps; ++step) {
         const int stage = (NS == 2) ? (step & 1) : 0;
         const int q_start = qt * Bq;
+        const int qh = kv_headid * group + gi;
+        const long long q_base = ((static_cast<long long>(batchid) * numQheads + qh) * Sq + q_start) * D_PAD;
         if (++qt == q_tiles) {
             qt = first_tile;
             ++gi;
@@ -554,8 +597,13 @@ flashattn_bwd_dkdv(
                     p[c] = valid ? exp2f(scores[2*r+c] * scale_log2 - l) : 0.0f;
                 }
                 prob[r] = transpose8(pack_float2_to_half2_u32(p[0], p[1]));
-                ds[r] = transpose8(pack_float2_to_half2_u32(
-                    p[0] * (dp[2*r] - delta), p[1] * (dp[2*r+1] - delta)));
+                const uint32_t pair = pack_float2_to_half2_u32(
+                    p[0] * (dp[2*r] - delta), p[1] * (dp[2*r+1] - delta));
+                ds[r] = transpose8(pair);
+                if constexpr (Fused) {
+                    const uint32_t addr = ds_tile + (row * DS_STRIDE + warp * 8 + lane4 * 2) * 2;
+                    asm volatile("st.shared.u32 [%0], %1;" :: "r"(addr), "r"(pair) : "memory");
+                }
             }
             #pragma unroll
             for (int vs = 0; vs < Dv; ++vs) {
@@ -568,6 +616,36 @@ flashattn_bwd_dkdv(
             }
         }
 
+        if constexpr (Fused) {
+            // Every warp has produced eight columns of dS. Redistribute
+            // the work across query rows and features for dQ = dS @ K.
+            __syncthreads();
+            constexpr int NT = D_PAD / 8;
+            constexpr int TILES = (Bq / 16) * NT;
+            #pragma unroll
+            for (int i = 0; i < (TILES + 7) / 8; ++i) {
+                const int tile = i * 8 + warp;
+                if (tile < TILES) {
+                    const int r = (tile / NT) * 16;
+                    const int col = (tile % NT) * 8;
+                    float acc[4] = {};
+                    #pragma unroll
+                    for (int j = 0; j < 64; j += 16) {
+                        uint32_t da[4], kt[2];
+                        ldmatrix_x4(da, ds_tile + ((r + lane16) * DS_STRIDE + j + (lane >> 4) * 8) * 2);
+                        const int k_col = tile_column<D_PAD, STRIDE>(lane16, col);
+                        ldmatrix_x2_trans(kt, Ks + ((j + lane16) * STRIDE + k_col) * 2);
+                        mma_m16n8k16(acc, da, kt);
+                    }
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        // Each warp updates consecutive FP32 words. Unpack and
+                        // scale only after all key blocks have contributed.
+                        atomicAdd(dQacc + q_base + tile * 128 + j * 32 + lane, acc[j]);
+                    }
+                }
+            }
+        }
         if constexpr (NS == 2) {
             asm volatile("cp.async.wait_group 0;\n" ::: "memory");
             __syncthreads();

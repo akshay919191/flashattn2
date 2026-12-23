@@ -140,3 +140,26 @@ def test_long_sequence(causal):
     for actual, ref in zip(torch.autograd.grad(out, args, grad),
                            torch.autograd.grad(expected, args, grad)):
         torch.testing.assert_close(actual, ref, atol=0.006, rtol=0.004)
+
+
+@pytest.mark.parametrize("d", DIMS)
+@pytest.mark.parametrize("sq,sk,hkv", [(512, 640, 1), (640, 512, 2)])
+@pytest.mark.parametrize("causal", [False, True])
+def test_fused_gradients(sq, sk, hkv, d, causal):
+    """Exercise packed dQ across groups, batches and fully masked query tiles."""
+    args = inputs(sq, sk, hkv, d)
+    oracle = tuple(x.detach().float().requires_grad_() for x in args)
+    ref, _ = reference(*oracle, causal)
+    out = flash_attn(*args, causal=causal)
+    grad = torch.randn(out.shape, device=out.device, dtype=out.dtype,
+                       generator=torch.Generator(device="cuda").manual_seed(119))
+    expected = torch.autograd.grad(ref, oracle, grad.float())
+    actual = torch.autograd.grad(out, args, grad, retain_graph=True)
+    repeat = torch.autograd.grad(out, args, grad)
+    for got, again, target in zip(actual, repeat, expected):
+        for result in (got, again):
+            torch.testing.assert_close(result.float(), target, atol=0.006, rtol=0.003)
+    for i in (1, 2):
+        assert torch.equal(actual[i], repeat[i])
+    if causal and sq > sk:
+        assert torch.count_nonzero(actual[0][:, :, :sq - sk]) == 0

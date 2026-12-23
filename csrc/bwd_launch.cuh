@@ -3,6 +3,7 @@
 #include "bwd_kernel.cuh"
 
 #include <torch/extension.h>
+#include <ATen/Context.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
@@ -10,13 +11,13 @@
 #include <limits>
 #include <vector>
 
-template<int D_PAD, int Bq, int NS, bool Masked, bool FULL>
+template<int D_PAD, int Bq, int NS, bool Masked, bool FULL, bool Fused = false>
 static void launch_bwd_dkdv(
     const torch::Tensor& Q, const torch::Tensor& K, const torch::Tensor& V,
     const torch::Tensor& dO, const torch::Tensor& L2, const torch::Tensor& Delta,
-    torch::Tensor& dK, torch::Tensor& dV, cudaStream_t stream)
+    torch::Tensor& dK, torch::Tensor& dV, cudaStream_t stream, float* dQacc = nullptr)
 {
-    constexpr size_t smem = flashattn_bwd_dkdv_smem_bytes<Bq, NS, D_PAD>();
+    constexpr size_t smem = flashattn_bwd_dkdv_smem_bytes<Bq, NS, D_PAD, Fused>();
     static_assert(smem <= 99 * 1024, "shared memory exceeds sm_86 block limit");
     const int B   = static_cast<int>(Q.size(0));
     const int H   = static_cast<int>(Q.size(1));
@@ -24,7 +25,7 @@ static void launch_bwd_dkdv(
     const int Skv = static_cast<int>(K.size(2));
     const int Hkv = static_cast<int>(K.size(1));
 
-    auto kernel = flashattn_bwd_dkdv<Bq, NS, D_PAD, Masked, FULL>;
+    auto kernel = flashattn_bwd_dkdv<Bq, NS, D_PAD, Masked, FULL, Fused>;
     C10_CUDA_CHECK(cudaFuncSetAttribute(
         kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
     C10_CUDA_CHECK(cudaFuncSetAttribute(
@@ -39,7 +40,7 @@ static void launch_bwd_dkdv(
         L2.data_ptr<float>(), Delta.data_ptr<float>(),
         reinterpret_cast<__half*>(dK.data_ptr<at::Half>()),
         reinterpret_cast<__half*>(dV.data_ptr<at::Half>()),
-        D_PAD, Skv, Sq, Hkv, H);
+        dQacc, D_PAD, Skv, Sq, Hkv, H);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -102,14 +103,33 @@ static std::vector<torch::Tensor> launch_bwd_impl(
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(Q.get_device());
 
+    // The fused kernel trades a linear FP32 workspace and unordered
+    // additions for one fewer score and probability-gradient product.
+    // Reserve room for dS at D=192 by using a 16-row query tile.
+    constexpr int FusedBq = D_PAD == 192 ? 16 : Bq;
+    const bool fuse = Sq >= 512 && Skv >= 512 && Sq % FusedBq == 0 &&
+                      Skv % 64 == 0 && !at::globalContext().deterministicAlgorithms();
+    auto workspace = fuse ? torch::empty(Q.sizes(), fopt) : torch::Tensor();
+    float* partial = fuse ? workspace.data_ptr<float>() : nullptr;
+
     const int rows_per_block = 4;
     flashattn_bwd_preprocess<D_PAD>
         <<<(total_rows_64 + rows_per_block - 1) / rows_per_block, dim3(128), 0, stream>>>(
             reinterpret_cast<const __half*>(O.data_ptr<at::Half>()),
             reinterpret_cast<const __half*>(dO.data_ptr<at::Half>()),
             L.data_ptr<float>(), Delta.data_ptr<float>(), L2.data_ptr<float>(),
-            actual_D, total_rows);
+            partial, actual_D, total_rows);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    if (fuse) {
+        launch_bwd_dkdv<D_PAD, FusedBq, NS, Masked, true, true>(
+            Q, K, V, dO, L2, Delta, dK, dV, stream, partial);
+        const int64_t threads = Q.numel() / 16;
+        flashattn_bwd_unpack<D_PAD><<<(threads + 255) / 256, 256, 0, stream>>>(
+            partial, reinterpret_cast<__half*>(dQ.data_ptr<at::Half>()), total_rows);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return {dQ, dK, dV};
+    }
 
     if ((Skv % 64 == 0) && (Sq % Bq == 0))
         launch_bwd_dkdv<D_PAD, Bq, NS, Masked, true >(Q, K, V, dO, L2, Delta, dK, dV, stream);

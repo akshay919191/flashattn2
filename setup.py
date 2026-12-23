@@ -4,12 +4,10 @@ import torch
 from setuptools import find_packages, setup
 from torch.utils.cpp_extension import BuildExtension, CUDAExtension
 
-if "TORCH_CUDA_ARCH_LIST" not in os.environ:
-    if torch.cuda.is_available():
-        major, minor = torch.cuda.get_device_capability()
-        os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
-    else:
-        os.environ["TORCH_CUDA_ARCH_LIST"] = "8.6"
+if not torch.version.cuda:
+    raise RuntimeError("Install a CUDA build of PyTorch before building flash-acc-reg.")
+if not os.environ.get("TORCH_CUDA_ARCH_LIST") and not torch.cuda.is_available():
+    raise RuntimeError("Set TORCH_CUDA_ARCH_LIST when building without a visible GPU.")
 
 debug = os.environ.get("FLASH_DEBUG", "0") == "1"
 fast_math = os.environ.get("FLASH_FAST_MATH", "1") == "1"
@@ -35,5 +33,5 @@ setup(
         )
     ],
     cmdclass={"build_ext": BuildExtension.with_options(use_ninja=True)},
-    python_requires=">=3.9",
+    python_requires=">=3.10",
 )

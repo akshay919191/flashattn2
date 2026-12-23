@@ -58,12 +58,18 @@ def test_bwd(N, D, causal, dtype):
     check("dV", dv, bv, rv, dtype)
 
 
-def test_bwd_deterministic_dkdv():
-    """Each gradient tile has one owner, including dK and dV."""
+def test_bwd_deterministic():
+    """PyTorch deterministic mode must use the single-writer dQ path."""
     q, k, v, do = make_qkvdo(2, 4, 1024, 128, torch.float16)
     o, L = ext.flash_fwd(q, k, v, True)
-    a = ext.flash_bwd(q, k, v, o, do, L, True)
-    b = ext.flash_bwd(q, k, v, o, do, L, True)
+    enabled = torch.are_deterministic_algorithms_enabled()
+    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    try:
+        torch.use_deterministic_algorithms(True)
+        a = ext.flash_bwd(q, k, v, o, do, L, True)
+        b = ext.flash_bwd(q, k, v, o, do, L, True)
+    finally:
+        torch.use_deterministic_algorithms(enabled, warn_only=warn_only)
     for first, second in zip(a, b):
         assert torch.equal(first, second)
 

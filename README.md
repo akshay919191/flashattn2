@@ -1,51 +1,31 @@
-# FlashAttention in CUDA C++
+# flash-acc-reg
 
-Fused FP16 attention for PyTorch, implemented in CUDA C++ and inline PTX. The forward and backward kernels use Tensor Cores, FP32 accumulation and tiled softmax. They support dense and causal attention, grouped and multi-query heads, and different query and key lengths.
+FP16 scaled dot-product attention for PyTorch, written in CUDA C++ and inline PTX. The kernels use Tensor Cores and FP32 accumulation. They process attention in tiles without storing the full attention matrix.
 
-[Build](#build) · [Use](#use) · [Test](#test) · [Benchmarks](#benchmarks) · [Kernel design and tile sizes](docs/kernels.md)
+[Installation](#installation) · [Usage](#usage) · [Tests](#tests) · [Benchmarks](#benchmarks) · [Kernel design](docs/kernels.md)
 
-On an **RTX 3050 6 GB Laptop GPU**, median speedup over the original implementation was **1.048× forward** and **1.032× backward** across 18 configurations per pass. The largest improvement was in backward at head dimension 256, with a **1.266×** median speedup. PyTorch Flash SDPA still led backward.
+## Installation
 
-## Build
-
-The tested setup uses Linux, Conda, Python 3.10, PyTorch 2.7.1+cu118, CUDA Toolkit 11.8 and GCC/G++ 11. You need an NVIDIA GPU with compute capability 8.0 or newer and a toolkit that supports its architecture. Testing and tuning were on sm_86.
+Build from source on Linux with Python 3.10+, an NVIDIA GPU with compute capability 8.0 or newer, and a CUDA toolkit with `nvcc` and a compatible C++17 compiler. Use CUDA 11.8 or newer with support for your GPU.
 
 ```bash
 git clone https://github.com/akshay919191/flashattn2.git
 cd flashattn2
-bash setup_env.sh
-conda activate akku
+python -m venv .venv
+source .venv/bin/activate
+```
+
+Install [CUDA-enabled PyTorch](https://pytorch.org/get-started/locally/) for your platform and CUDA toolkit in the active environment. Then install the dependencies and build the extension.
+
+```bash
+python -m pip install -r requirements.txt
+python -m pip install -e . --no-build-isolation
 python -m tests.smoke
 ```
 
-The script creates `akku` from [environment.yml](environment.yml) if needed, then builds the extension in editable mode. An existing `akku` must already have the [Python dependencies](requirements.txt). The script uses the visible GPU's architecture and two build workers by default. It does not install system packages.
+The build uses PyTorch's CUDA extension tools. Set `CUDA_HOME` if the toolkit is outside the default search path. For a build machine without a visible GPU, set `TORCH_CUDA_ARCH_LIST` to the target architectures. Rebuild after editing CUDA sources or headers.
 
-<details>
-<summary>System prerequisites, custom toolchains and manual builds</summary>
-
-For Ubuntu or Debian with the NVIDIA CUDA package repository configured, the tested toolchain can be installed with
-
-```bash
-sudo apt install gcc-11 g++-11 cuda-nvcc-11-8 cuda-libraries-dev-11-8
-```
-
-The script defaults to `/usr/local/cuda-11.8`, `gcc-11` and `g++-11`. Set `FLASH_CUDA_HOME`, `FLASH_CC` and `FLASH_CXX` for other paths. The toolkit must match your PyTorch CUDA build. Set `TORCH_CUDA_ARCH_LIST` to target a different architecture.
-
-To build manually in a Python 3.10 environment from the repo root, run
-
-```bash
-export CUDA_HOME=/usr/local/cuda-11.8
-export PATH="$CUDA_HOME/bin:$PATH"
-export CC=gcc-11 CXX=g++-11 MAX_JOBS=2
-python -m pip install -r requirements.txt
-python -m pip install -e . --no-build-isolation
-```
-
-Rebuild after editing CUDA headers. To debug, set `FLASH_DEBUG=1` before building. Set `FLASH_FAST_MATH=0` to disable fast math for the installed extension.
-
-</details>
-
-## Use
+## Usage
 
 ```python
 import torch
@@ -55,102 +35,68 @@ def tensor(heads, length):
     return torch.randn(2, heads, length, 64, device="cuda",
                        dtype=torch.float16, requires_grad=True)
 
-q = tensor(8, 129)
-k = tensor(2, 257)
-v = tensor(2, 257)
+q = tensor(8, 1024)
+k = tensor(2, 1024)
+v = tensor(2, 1024)
+
 out = flash_attn(q, k, v, causal=True)
 out.float().square().mean().backward()
-print(out.shape)  # torch.Size([2, 8, 129, 64])
+print(out.shape)  # torch.Size([2, 8, 1024, 64])
 ```
 
-| Input | Contract |
+### API
+
+`flash_attn(q, k, v, causal=False)` returns a tensor with the same shape and dtype as `q`.
+
+| Parameter | Supported values |
 |---|---|
-| Q and output | `[B, H, Sq, D]` |
-| K and V | `[B, Hkv, Skv, D]` with the same head count and length |
-| Head counts | `Hkv` divides `H`. Use `Hkv = 1` for multi-query attention. |
-| Head dimension | 32, 64, 80, 96, 128, 160, 192, 224 or 256 |
-| Dtype and layout | FP16 on one CUDA device. The wrapper makes strided inputs contiguous. Vector loads require 16-byte alignment. |
-| Mask | Dense by default. Set `causal=True` for bottom-right alignment. No dropout or arbitrary masks. |
+| Query | `[batch, query_heads, query_length, head_dim]` |
+| Key and value | `[batch, kv_heads, kv_length, head_dim]` |
+| Head dimension | 32, 64, 80, 96, 128, 160, 192, 224, 256 |
+| Head grouping | Multi-head, grouped-query and multi-query attention. The KV head count must divide the query head count. |
+| Device and dtype | FP16 tensors on the same CUDA device. The wrapper makes strided inputs contiguous. Vector loads require 16-byte alignment. |
+| Mask | Dense or bottom-right causal. Dropout and arbitrary masks are unsupported. |
 
-Lengths must be positive and may end partway through a tile. In causal mode, query row `i` sees keys `j ≤ i + Skv − Sq`. When `Sq > Skv`, the first `Sq − Skv` rows are fully masked. They return **zero output and zero query gradient**. Earlier versions returned NaNs.
+Query and KV lengths may differ and need not be tile multiples. For causal attention, query row `i` sees keys `j ≤ i + kv_length − query_length`. Fully masked rows return zero output and zero query gradient.
 
-The low-level `_C.flash_fwd(q, k, v, causal)` returns the output and FP32 natural-log log-sum-exp of shape `[B, H, Sq]`, with `-inf` for empty rows. The autograd wrapper saves these tensors for backward.
+For long, aligned inputs, backward reuses a single score tile for all three gradients. This path uses an FP32 workspace with one element per query element. Parallel additions can cause small differences in query gradients between runs. Enable `torch.use_deterministic_algorithms(True)` for deterministic backward. See [dispatch rules and memory requirements](docs/kernels.md).
 
-## Test
+## Tests
 
 ```bash
-python -m tests.smoke               # 54 small forward and backward cases
 python -m pytest -q tests/test_edges.py
-python -m pytest -q                 # full CUDA suite
+python -m pytest -q
 ```
 
-**787 tests passed** on the tested GPU. The suite checks outputs, log-sum-exp, all three gradients and bitwise repeatability. It includes lengths up to 8,193, partial tiles, GQA/MQA, empty rows, large logits, non-default streams and rejected inputs. [Validation log](benchmarks/results/validation.txt)
+The test suite checks outputs, log-sum-exp and all three gradients. It covers partial tiles, grouped heads, unequal lengths, fully masked rows, large logits, non-default streams, deterministic mode and invalid inputs. The [edge tests](tests/test_edges.py) use an explicit FP32 reference with fixed tolerances for rectangular attention.
 
-[Rectangular tests](tests/test_edges.py) build a bottom-right mask explicitly and differentiate an FP32 reference. They use fixed absolute/relative tolerances of 0.002/0.001 for output, 0.006/0.003 for gradients and 0.00002/0.00001 for log-sum-exp. Empty outputs and query gradients must be exactly zero.
-
-<details>
-<summary>Check memory access, barriers and shared-memory races</summary>
-
-With NVIDIA Compute Sanitizer on `PATH`, run
-
-```bash
-for tool in memcheck synccheck racecheck; do
-    compute-sanitizer --error-exitcode 1 --tool "$tool" \
-        --kernel-name kns=flashattn_ python -m tests.smoke || exit 1
-done
-```
-
-All three checks completed on the 54 smoke cases with zero errors or reported hazards. These checks cover the custom kernels.
-
-</details>
+[Validation log](benchmarks/results/validation.txt) · [Compute Sanitizer commands](benchmarks/README.md#compute-sanitizer)
 
 ## Benchmarks
 
-The main sweep compares the tuned kernels, [original revision 3702610](https://github.com/akshay919191/flashattn2/commit/3702610f2cabb286587b46b09a4ec9f23818f785) and PyTorch's forced Flash SDPA backend on the same GPU and inputs. Each pass covers batch 1, eight heads, three sequence lengths, three head dimensions and two masks.
+The benchmark compares `flash_attn` with PyTorch `scaled_dot_product_attention` using its Flash backend. Both run on the same inputs through their public Python APIs. Forward and backward are timed separately.
 
-| Pass | vs original | vs Flash SDPA | Faster than original | Faster than Flash SDPA |
-|---|---:|---:|---:|---:|
-| Forward | 1.048× | 1.059× | 18 / 18 | 17 / 18 |
-| Backward | 1.032× | 0.815× | 17 / 18 | 0 / 18 |
+The recorded sweep covers 18 configurations per pass with FP16 inputs, batch size 1, eight heads, and both dense and causal attention. Speedup is PyTorch latency divided by flash-acc-reg latency. Values above 1 favor flash-acc-reg.
 
-Speedup is reference latency divided by tuned latency, summarized by the median of the per-case ratios. Ratios above 1 favor the tuned kernels. One backward case tied the original. Small differences are sensitive to laptop clock and power changes.
+| Pass | Median speedup | Cases with lower latency |
+|---|---:|---:|
+| Forward | 1.096× | 18 / 18 |
+| Backward | 1.027× | 13 / 18 |
 
-![Forward throughput for dense and causal attention at head dimensions 64, 128 and 256](docs/figures/fwd.png)
+Backward was slower on five configurations, including all three dense cases at head dimension 128. These measurements describe one GPU and software stack. Run the benchmark locally to measure your workload.
 
-![Backward throughput for dense and causal attention at head dimensions 64, 128 and 256](docs/figures/bwd.png)
+![Forward throughput by sequence length, mask and head dimension](docs/figures/fwd.png)
 
-At D = 256, eight warps split the key rows for dK/dV. A two-stage pipeline fits under the GPU's shared-memory limit by permuting 16-byte chunks within rows. Both gradient kernels still recompute scores. [Tile choices, memory accounting and remaining bottlenecks](docs/kernels.md)
-
-[Main CSV](benchmarks/results/compare.csv) · [Individual timings and environment](benchmarks/results/compare.json) · [Other dimensions](benchmarks/results/extra.csv) · [Supplemental timings](benchmarks/results/extra.json)
-
-The supplemental sweep covers the six remaining dimensions at N = 2,048 with automatic SDPA backend selection. On this setup PyTorch's Flash backend rejected training at D = 224. Dense forward at D = 224 was about 1.5% slower than the original. These results are separate from the table and charts.
-
-### Reproduce
+![Backward throughput by sequence length, mask and head dimension](docs/figures/bwd.png)
 
 ```bash
-# Quick comparison with the installed PyTorch Flash backend
-python -m benchmarks.compare --dims 64 --seqlens 1024 --iters 9
-
-# Rebuild the original commit in a temporary directory and regenerate results
+python -m benchmarks.compare --dims 64 --seqlens 1024 --iters 10
 bash benchmarks/reproduce.sh
-
-# Redraw the charts from the recorded data without running CUDA
-python -m benchmarks.plot
 ```
 
-The reproduction script requires Git history containing `3702610`. It leaves the current checkout on its branch. The standalone benchmark supports `--sdpa-backend auto` for shapes unsupported by Flash SDPA.
-
-<details>
-<summary>Timing protocol</summary>
-
-Each case uses five warmup calls per implementation and 21 CUDA-event samples. The benchmark rotates execution order, clears a 16 MiB scratch buffer before each timed region, and reports the median. Raw timings are in milliseconds. Backward excludes forward and uses a retained graph for PyTorch. The custom measurement calls the extension directly.
-
-Reported TFLOP/s uses `4 × B × H × N² × D` for forward and `10 × B × H × N² × D` for backward, halved for causal attention. These are effective operation counts. They exclude extra recomputation and masking overhead. Older `fwd.csv` and `bwd.csv` files used other protocols and do not feed the charts.
-
-</details>
+[Methodology](benchmarks/README.md) · [Latency and throughput](benchmarks/results/compare.csv) · [Hardware, software and raw timings](benchmarks/results/compare.json)
 
 ## References
 
 - [FlashAttention](https://arxiv.org/abs/2205.14135) and [FlashAttention-2](https://arxiv.org/abs/2307.08691)
 - [FlashAttention API and mask conventions](https://github.com/Dao-AILab/flash-attention)
-- [NVIDIA Ampere tuning guide](https://docs.nvidia.com/cuda/archive/12.5.1/ampere-tuning-guide/index.html)
